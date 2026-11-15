@@ -92,6 +92,7 @@ class AudioManager {
   void teardownI2s();
 
   bool codecInit();
+  bool codecConfigureRate(uint32_t sampleRate);
   bool codecWrite(uint8_t reg, uint8_t value);
   void codecMute(bool mute);
   void setAmp(bool on);
@@ -108,6 +109,9 @@ class AudioManager {
   void* txChan_ = nullptr;  // i2s_chan_handle_t (kept void* to slim the header)
   volatile bool chanEnabled_ = false;
   uint32_t currentRate_ = 0;
+  // Codec clock rate currently programmed. 0 = codec clocks are rate-agnostic
+  // (ES8311 deriving MCLK from BCLK, ES8388, plain I2S DAC) or not initialized.
+  uint32_t codecRate_ = 0;
 };
 
 }  // namespace freeink

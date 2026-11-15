@@ -17,6 +17,9 @@ namespace {
 
 constexpr uint32_t CODEC_I2C_HZ = 100000;  // OEM bus speed (shared with touch)
 constexpr size_t READ_CHUNK = 1024;        // mono source bytes per loop pass
+// 8K covered only the built-in WAV cues. The music player decodes minimp3 on
+// this task, whose frame needs ~13 KB, so keep headroom for both.
+constexpr uint32_t AUDIO_TASK_STACK = 24576;
 
 // ES8388 playback init recovered from the Murphy OEM firmware — exact register
 // order matters (staged mute -> clocks/format -> mixers -> power -> unmute).
@@ -113,10 +116,49 @@ bool AudioManager::codecInit() {
         break;
       }
     }
-    if (ok) return true;
+    if (ok) {
+      codecRate_ = cfg.output == BoardConfig::AudioOutput::I2sEs8311Mclk16k ? 16000 : 0;
+      return true;
+    }
     delay(100);
   }
   return false;
+}
+
+// ES8311 with an external MCLK: the I2S master always runs MCLK = 256*fs, so
+// the codec's pre-divider and multiplier stay at 1 (reg 0x02 = 0) and the LRCK
+// divider stays at 256 (reg 0x07/0x08 = 0x00/0xFF) for every rate. Only the
+// DAC oversampling ratio changes between rate groups, matching the
+// esp_codec_dev ES8311 clock table: 0x20 up to 16 kHz, 0x10 above.
+// Registers are written while the DAC is muted (stop() muted it), so a rate
+// switch on a running stream is silent.
+//
+// The 16 kHz values are byte-identical to ES8311_MCLK_16K_INIT, so existing
+// sound feedback keeps its original clocking; this only adds the other rates.
+bool AudioManager::codecConfigureRate(uint32_t sampleRate) {
+  const auto& cfg = BoardConfig::ACTIVE.audio;
+  if (cfg.output != BoardConfig::AudioOutput::I2sEs8311Mclk16k) return true;
+  if (codecRate_ == sampleRate) return true;
+
+  // DAC OSR: 0x20 for 8/11.025/12/16 kHz, 0x10 for 22.05/24/32/44.1/48 kHz.
+  const uint8_t dacOsr = sampleRate > 16000 ? 0x10 : 0x20;
+  const RegVal clocks[] = {
+      {0x02, 0x00},  // CLK_MANAGER: pre-divider 1, multiplier 1
+      {0x03, 0x10},  // ADC OSR
+      {0x04, dacOsr},// DAC OSR
+      {0x05, 0x00},  // ADC/DAC divider 1
+      {0x06, 0x03},  // BCLK divider 4 -> BCLK = 64*fs
+      {0x07, 0x00},  // LRCK divider high
+      {0x08, 0xFF},  // LRCK divider low -> 256
+  };
+  for (const auto& rv : clocks) {
+    if (!codecWrite(rv.reg, rv.val)) {
+      codecRate_ = 0;
+      return false;
+    }
+  }
+  codecRate_ = sampleRate;
+  return true;
 }
 
 bool AudioManager::begin() {
@@ -248,10 +290,6 @@ bool AudioManager::parseWavHeader(const WavSource& source, WavInfo& info) {
 
 bool AudioManager::ensureI2s(uint32_t sampleRate) {
   const auto& cfg = BoardConfig::ACTIVE.audio;
-  if (cfg.output == BoardConfig::AudioOutput::I2sEs8311Mclk16k && sampleRate != 16000) {
-    log_e("external-mclk ES8311 supports 16 kHz PCM only");
-    return false;
-  }
   i2s_chan_handle_t tx = (i2s_chan_handle_t)txChan_;
 
   if (tx && currentRate_ == sampleRate) {
@@ -329,6 +367,10 @@ bool AudioManager::play(const WavSource& source, bool loop) {
     log_e("i2s setup failed");
     return false;
   }
+  if (!codecConfigureRate(info.sampleRate)) {
+    log_e("codec clock setup failed for %u Hz", (unsigned)info.sampleRate);
+    return false;
+  }
   if (!source.seek(info.dataStart)) return false;
 
   return startPlayback(source, info, loop);
@@ -347,6 +389,10 @@ bool AudioManager::playPcm(const PcmSource& source, uint32_t sampleRate, uint8_t
   }
   if (!ensureI2s(sampleRate)) {
     log_e("i2s setup failed");
+    return false;
+  }
+  if (!codecConfigureRate(sampleRate)) {
+    log_e("codec clock setup failed for %u Hz", (unsigned)sampleRate);
     return false;
   }
 
@@ -374,8 +420,9 @@ bool AudioManager::startPlayback(const WavSource& source, const WavInfo& info, b
   playbackState_.store(PlaybackState::Playing, std::memory_order_release);
 
   // Same shape as the OEM "musicTask" (high priority, core 0 — the Arduino
-  // loop owns core 1); 8K stack covers the on-stack sample buffers.
-  if (xTaskCreatePinnedToCore(taskEntry, "audio_play", 8192, this, 10, &task_, 0) != pdPASS) {
+  // loop owns core 1). The stack covers the on-stack sample buffers plus,
+  // for the music player, minimp3's ~13 KB decoder frame.
+  if (xTaskCreatePinnedToCore(taskEntry, "audio_play", AUDIO_TASK_STACK, this, 10, &task_, 0) != pdPASS) {
     task_ = nullptr;
     playbackState_.store(PlaybackState::Idle, std::memory_order_release);
     return false;
