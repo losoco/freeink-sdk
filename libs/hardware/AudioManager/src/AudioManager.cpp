@@ -21,6 +21,14 @@ constexpr size_t READ_CHUNK = 1024;        // mono source bytes per loop pass
 // this task, whose frame needs ~13 KB, so keep headroom for both.
 constexpr uint32_t AUDIO_TASK_STACK = 24576;
 
+// Static fallback for the playback task. A networked source (radio) keeps a TLS
+// session alive while it plays, and the handshake can fragment internal RAM
+// below one contiguous 24 KB stack; this buffer is reserved in .bss so the task
+// still starts. Only one playback task exists at a time, so one buffer serves
+// both the heap path's fallback and every later playback.
+StaticTask_t audioStaticTask;
+StackType_t audioStaticStack[AUDIO_TASK_STACK / sizeof(StackType_t)];
+
 // ES8388 playback init recovered from the Murphy OEM firmware — exact register
 // order matters (staged mute -> clocks/format -> mixers -> power -> unmute).
 struct RegVal {
@@ -423,9 +431,18 @@ bool AudioManager::startPlayback(const WavSource& source, const WavInfo& info, b
   // loop owns core 1). The stack covers the on-stack sample buffers plus,
   // for the music player, minimp3's ~13 KB decoder frame.
   if (xTaskCreatePinnedToCore(taskEntry, "audio_play", AUDIO_TASK_STACK, this, 10, &task_, 0) != pdPASS) {
-    task_ = nullptr;
-    playbackState_.store(PlaybackState::Idle, std::memory_order_release);
-    return false;
+    // A live TLS session can fragment internal RAM below one contiguous stack
+    // (measured 23.5 KB free against a 24 KB request). Fall back to a static
+    // buffer so networked audio still starts; the heap path stays first so
+    // ordinary playback keeps using the allocator.
+    task_ = xTaskCreateStaticPinnedToCore(taskEntry, "audio_play", AUDIO_TASK_STACK / sizeof(StackType_t), this, 10,
+                                          audioStaticStack, &audioStaticTask, 0);
+    if (task_ == nullptr) {
+      log_e("audio task create failed: stack=%u largest=%u", (unsigned)AUDIO_TASK_STACK,
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+      playbackState_.store(PlaybackState::Idle, std::memory_order_release);
+      return false;
+    }
   }
   return true;
 }
