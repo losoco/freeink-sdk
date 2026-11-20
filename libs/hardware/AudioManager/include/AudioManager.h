@@ -72,6 +72,28 @@ class AudioManager {
   void stop();
   bool isPlaying() const { return playbackState_.load(std::memory_order_acquire) != PlaybackState::Idle; }
 
+  // Microphone capture. Only boards whose codec digitizes an analog mic onto
+  // the ESP32 I2S DIN line (MicInput::I2sCodec) support it. Playback and
+  // capture share one I2S peripheral: beginCapture() stops playback, and
+  // endCapture() leaves the codec in its playback state. Frames are always
+  // interleaved 16-bit stereo (the codec's ADC drives both slots).
+  bool hasMic() const;
+  // dinOverride >= 0 replaces the board's microphone data pin (diagnostics).
+  bool beginCapture(uint32_t sampleRate, int8_t dinOverride = -1);
+  // Blocking read; returns the byte count actually read, 0 on timeout.
+  size_t readCapture(uint8_t* dst, size_t len, uint32_t timeoutMs);
+  // Diagnostics only: feed the capture-time TX channel (interleaved 16-bit
+  // stereo) so the RX path can be looped back from the DOUT pin.
+  size_t writeCapture(const uint8_t* src, size_t len, uint32_t timeoutMs);
+  void endCapture();
+  bool isCapturing() const { return captureChan_ != nullptr; }
+
+  // Diagnostics only: raw codec register access so the serial debug commands
+  // can poke a codec without a reflash. peekCodec() returns 0xFF when the
+  // codec does not ACK.
+  bool pokeCodec(uint8_t reg, uint8_t value) { return codecWrite(reg, value); }
+  uint8_t peekCodec(uint8_t reg) { return codecRead(reg); }
+
   // Codec power-down (CHIPPOWER off). begin() restores it.
   void powerDown();
 
@@ -93,7 +115,10 @@ class AudioManager {
 
   bool codecInit();
   bool codecConfigureRate(uint32_t sampleRate);
+  bool codecStartAdc();
+  void codecStopAdc();
   bool codecWrite(uint8_t reg, uint8_t value);
+  uint8_t codecRead(uint8_t reg);
   void codecMute(bool mute);
   void setAmp(bool on);
   void rollbackBegin();
@@ -107,6 +132,8 @@ class AudioManager {
   bool loop_ = false;
 
   void* txChan_ = nullptr;  // i2s_chan_handle_t (kept void* to slim the header)
+  void* captureChan_ = nullptr;  // i2s_chan_handle_t in RX mode
+  void* captureTx_ = nullptr;    // i2s_chan_handle_t in TX mode while capturing
   volatile bool chanEnabled_ = false;
   uint32_t currentRate_ = 0;
   // Codec clock rate currently programmed. 0 = codec clocks are rate-agnostic

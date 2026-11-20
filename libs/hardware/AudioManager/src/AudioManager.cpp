@@ -95,6 +95,17 @@ bool AudioManager::codecWrite(uint8_t reg, uint8_t value) {
   return Wire.endTransmission() == 0;
 }
 
+// Read back one register. Only used to diagnose the capture path; returns 0xFF
+// when the codec does not ACK.
+uint8_t AudioManager::codecRead(uint8_t reg) {
+  const auto& cfg = BoardConfig::ACTIVE.audio;
+  Wire.beginTransmission(cfg.codecAddr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0xFF;
+  if (Wire.requestFrom((int)cfg.codecAddr, 1) != 1) return 0xFF;
+  return (uint8_t)Wire.read();
+}
+
 bool AudioManager::codecInit() {
   const auto& cfg = BoardConfig::ACTIVE.audio;
   if (cfg.codecAddr == 0) return true;  // plain I2S DAC, nothing to configure
@@ -627,6 +638,174 @@ void AudioManager::taskLoop() {
   vTaskDelete(nullptr);
 }
 
+bool AudioManager::hasMic() const {
+  return BoardConfig::ACTIVE.mic.input == BoardConfig::MicInput::I2sCodec;
+}
+
+bool AudioManager::codecStartAdc() {
+  const auto& cfg = BoardConfig::ACTIVE.audio;
+  if (cfg.codecAddr == 0) return false;
+  // Register-for-register port of the vendor's proven recording path: the
+  // ESP-IDF 02_Mic_test example drives the codec through esp_codec_dev, whose
+  // ES8311 driver runs es8311_open() and then es8311_start(). The playback-only
+  // init above never touches the capture-only blocks, and the ADC then streams
+  // digital silence.
+  //
+  // Deliberately no chip reset here: the vendor sequence relies on the reset
+  // defaults of the reserved blocks and programs the analog reference (0x44)
+  // last, so a reset followed by a partial rewrite reintroduces the silence.
+  const RegVal open[] = {
+      {0x44, 0x08},  // GPIO: analog reference default; written twice because the
+      {0x44, 0x08},  // first I2C write after power-up is occasionally dropped
+      {0x01, 0x30},  // CLK_MANAGER: clocks gated while the blocks are set up
+      {0x02, 0x00},  // CLK_MANAGER: pre-divider 1, pre-multiplier 1x
+      {0x03, 0x10},  // CLK_MANAGER: single speed, ADC OSR 0x10
+      {0x16, 0x24},  // ADC gain default (replaced by the +42 dB value below)
+      {0x05, 0x00},  // CLK_MANAGER: ADC/DAC dividers 1
+      {0x0B, 0x00},  // SYSTEM
+      {0x0C, 0x00},  // SYSTEM
+      {0x10, 0x1F},  // SYSTEM
+      {0x11, 0x7F},  // SYSTEM
+      {0x00, 0x80},  // RESET: chip state machine on, slave mode
+      {0x01, 0x3F},  // CLK_MANAGER: internal MCLK from the MCLK pin, not inverted
+      {0x13, 0x10},  // SYSTEM: enable the HP output driver
+      {0x1B, 0x0A},  // ADC: EQ / ALC setup
+      {0x1C, 0x6A},  // ADC: EQ bypass + digital DC offset cancel
+      {0x44, 0x58},  // GPIO: internal reference ADCL + DACR — the ADC needs it
+  };
+  const RegVal start[] = {
+      {0x17, 0xBF},  // ADC: ALC enable
+      {0x0E, 0x02},  // SYSTEM: analog PGA + ADC modulator power
+      {0x12, 0x00},  // SYSTEM: DAC power
+      {0x14, 0x1A},  // ADC: analog microphone (bit6 = 0), no digital mic
+      {0x0D, 0x01},  // SYSTEM: analog circuitry power
+      {0x15, 0x40},  // ADC: ramp rate
+      {0x37, 0x08},  // DAC: bypass the equalizer
+      {0x45, 0x00},  // GP
+      {0x09, 0x0C},  // SDP in: I2S, 16-bit, data path enabled (bit6 = 0)
+      {0x0A, 0x0C},  // SDP out: I2S, 16-bit, data path enabled (bit6 = 0)
+      {0x16, 0x07},  // ADC: microphone PGA +42 dB (0-based code, 8 is out of range)
+  };
+  bool ok = true;
+  // DAC oversampling ratio follows the rate, like the vendor's set_fs: 0x20 up
+  // to 16 kHz, 0x10 above. codecConfigureRate() already set it for a rate
+  // switch, but it short-circuits when the rate did not change.
+  const uint8_t dacOsr = codecRate_ > 16000 ? 0x10 : 0x20;
+  ok = codecWrite(0x04, dacOsr) && ok;
+  for (const auto& rv : open) ok = codecWrite(rv.reg, rv.val) && ok;
+  for (const auto& rv : start) ok = codecWrite(rv.reg, rv.val) && ok;
+  return ok;
+}
+
+void AudioManager::codecStopAdc() {
+  const auto& cfg = BoardConfig::ACTIVE.audio;
+  if (cfg.codecAddr == 0) return;
+  // The capture start resets the codec, so leave a plain playback state behind:
+  // re-run the playback init and re-apply the muted DAC that stop() expects.
+  codecInit();
+  codecMute(true);
+}
+
+bool AudioManager::beginCapture(uint32_t sampleRate, int8_t dinOverride) {
+  const auto& cfg = BoardConfig::ACTIVE.audio;
+  const auto& mic = BoardConfig::ACTIVE.mic;
+  if (mic.input != BoardConfig::MicInput::I2sCodec) {
+    log_e("board has no I2S codec microphone");
+    return false;
+  }
+  if (sampleRate < 8000 || sampleRate > 48000) return false;
+  if (!begun_ && !begin()) return false;
+
+  // The recorder and the player never run together, so the one I2S
+  // peripheral is rebuilt in RX mode instead of paying for a duplex channel.
+  stop();
+  teardownI2s();
+
+  i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  // Duplex like the vendor's echo test: the codec expects SDIN to be driven by
+  // a live BCLK/LRCK pair, and auto_clear feeds it silence instead of stale DMA
+  // contents while nothing is written to TX.
+  chanCfg.auto_clear = true;
+  i2s_chan_handle_t tx = nullptr;
+  i2s_chan_handle_t rx = nullptr;
+  if (i2s_new_channel(&chanCfg, &tx, &rx) != ESP_OK) return false;
+
+  i2s_std_config_t std = {};
+  std.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(sampleRate);
+  std.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
+  std.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+  std.gpio_cfg.mclk = cfg.mclk == BoardConfig::PIN_UNASSIGNED ? I2S_GPIO_UNUSED
+                                                              : (gpio_num_t)cfg.mclk;
+  std.gpio_cfg.bclk = (gpio_num_t)cfg.bclk;
+  std.gpio_cfg.ws = (gpio_num_t)cfg.lrclk;
+  std.gpio_cfg.dout = cfg.dout == BoardConfig::PIN_UNASSIGNED ? I2S_GPIO_UNUSED : (gpio_num_t)cfg.dout;
+  std.gpio_cfg.din = (gpio_num_t)(dinOverride >= 0 ? dinOverride : mic.data);
+
+  if (i2s_channel_init_std_mode(tx, &std) != ESP_OK || i2s_channel_init_std_mode(rx, &std) != ESP_OK) {
+    i2s_del_channel(tx);
+    i2s_del_channel(rx);
+    return false;
+  }
+  if (i2s_channel_enable(tx) != ESP_OK || i2s_channel_enable(rx) != ESP_OK) {
+    i2s_del_channel(tx);
+    i2s_del_channel(rx);
+    return false;
+  }
+  captureTx_ = tx;
+  captureChan_ = rx;
+
+  // The vendor's ES8311 bring-up (es8311_open) raises the PA pin before the ADC
+  // comes on, and the shell-free path here mirrors it: on this board the same
+  // enable also feeds the microphone bias, so keeping it low leaves the ADC
+  // reading a dead input.
+  setAmp(true);
+
+  // Rebuilding I2S stops MCLK/BCLK for a moment, and the ES8311 latches its
+  // serial-port state against the clocks it saw, so re-run the full bring-up
+  // now that the RX clock is live before switching the ADC on.
+  if (isEs8311(cfg.output)) codecInit();
+  if (!codecConfigureRate(sampleRate) || !codecStartAdc()) {
+    log_e("codec ADC start failed");
+    endCapture();
+    return false;
+  }
+  return true;
+}
+
+size_t AudioManager::readCapture(uint8_t* dst, size_t len, uint32_t timeoutMs) {
+  if (!captureChan_ || !dst || len == 0) return 0;
+  size_t got = 0;
+  if (i2s_channel_read((i2s_chan_handle_t)captureChan_, dst, len, &got, pdMS_TO_TICKS(timeoutMs)) != ESP_OK) {
+    return 0;
+  }
+  return got;
+}
+
+size_t AudioManager::writeCapture(const uint8_t* src, size_t len, uint32_t timeoutMs) {
+  if (!captureTx_ || !src || len == 0) return 0;
+  size_t written = 0;
+  if (i2s_channel_write((i2s_chan_handle_t)captureTx_, src, len, &written, pdMS_TO_TICKS(timeoutMs)) != ESP_OK) {
+    return 0;
+  }
+  return written;
+}
+
+void AudioManager::endCapture() {
+  if (!captureChan_) return;
+  i2s_chan_handle_t rx = (i2s_chan_handle_t)captureChan_;
+  i2s_chan_handle_t tx = (i2s_chan_handle_t)captureTx_;
+  i2s_channel_disable(rx);
+  if (tx) i2s_channel_disable(tx);
+  i2s_del_channel(rx);
+  if (tx) i2s_del_channel(tx);
+  captureChan_ = nullptr;
+  captureTx_ = nullptr;
+  setAmp(false);  // playback raises it again per stream
+  codecStopAdc();
+  // The next play() must not reuse the deleted TX channel or its rate.
+  currentRate_ = 0;
+}
+
 }  // namespace freeink
 
 #else  // !FREEINK_CAP_AUDIO — stubs so callers need no #ifdefs
@@ -641,12 +820,18 @@ bool AudioManager::playBuffer(const uint8_t*, size_t, bool) { return false; }
 bool AudioManager::requestRestart() { return false; }
 void AudioManager::stop() {}
 void AudioManager::powerDown() {}
+bool AudioManager::hasMic() const { return false; }
+bool AudioManager::beginCapture(uint32_t, int8_t) { return false; }
+size_t AudioManager::readCapture(uint8_t*, size_t, uint32_t) { return 0; }
+size_t AudioManager::writeCapture(const uint8_t*, size_t, uint32_t) { return 0; }
+void AudioManager::endCapture() {}
 bool AudioManager::parseWavHeader(const WavSource&, WavInfo&) { return false; }
 bool AudioManager::startPlayback(const WavSource&, const WavInfo&, bool) { return false; }
 bool AudioManager::ensureI2s(uint32_t) { return false; }
 void AudioManager::teardownI2s() {}
 bool AudioManager::codecInit() { return false; }
 bool AudioManager::codecWrite(uint8_t, uint8_t) { return false; }
+uint8_t AudioManager::codecRead(uint8_t) { return 0xFF; }
 void AudioManager::codecMute(bool) {}
 void AudioManager::setAmp(bool) {}
 void AudioManager::rollbackBegin() {}

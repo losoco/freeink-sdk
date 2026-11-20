@@ -819,11 +819,13 @@ struct LedConfig {
 
 // Microphone input path (MicInput::None disables it). PDM mics (e.g. the Sticky's
 // MSM261DDB020) need a clock out + data in; `enable` powers the mic rail.
-enum class MicInput : uint8_t { None, Pdm, MetalioModule };
+// I2sCodec: the control codec (ES8311) digitizes its analog mic and drives the
+// ESP32 I2S DIN line; no separate PDM microphone exists on those boards.
+enum class MicInput : uint8_t { None, Pdm, MetalioModule, I2sCodec };
 struct MicConfig {
   MicInput input;
-  int8_t clk;     // PDM clock (output to mic)
-  int8_t data;    // PDM data (input from mic)
+  int8_t clk;     // PDM clock (output to mic); unused for I2sCodec
+  int8_t data;    // PDM data (input from mic) or I2S DIN for I2sCodec
   int8_t enable;  // mic power/enable pin (PIN_UNASSIGNED if none)
   bool enableActiveHigh;
 };
@@ -2071,7 +2073,8 @@ constexpr BoardProfile WAVESHARE_EPAPER_397 = {
     NO_FLIP,
     {16, 17, 15, 7, 8, 18, 4},
     NO_GAUGE,
-    NO_MIC,
+    // ES8311 ADC -> ESP32 I2S DIN (vendor board_cfg: i2s din 21).
+    {MicInput::I2sCodec, PIN_UNASSIGNED, 21, PIN_UNASSIGNED, true},
     {41, 42, 400000, 0x51, 0, 0, 0, RtcType::Pcf85063, ImuType::None},
     1.0f,
     {}};
