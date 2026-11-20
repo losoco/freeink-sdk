@@ -57,17 +57,23 @@ constexpr RegVal ES8311_INIT[] = {
     {0x0D, 0x01},  // SYSTEM: power up analog circuitry
     {0x12, 0x00},  // SYSTEM: power up DAC
     {0x13, 0x10},  // SYSTEM: enable output to HP drive
-    {0x32, 0xCF},  // DAC volume +16 dB (M5's default for the 1W speaker)
+    {0x32, 0xBF},  // DAC volume 0 dB; setVolume() applies the user level before playback
     {0x37, 0x08},  // DAC: bypass equalizer
 };
 
 constexpr RegVal ES8311_MCLK_16K_INIT[] = {
     {0x00, 0x80}, {0x01, 0x3F}, {0x02, 0x00}, {0x03, 0x10}, {0x04, 0x20},
     {0x05, 0x00}, {0x06, 0x03}, {0x07, 0x00}, {0x08, 0xFF}, {0x09, 0x0C},
-    {0x0D, 0x01}, {0x12, 0x00}, {0x13, 0x10}, {0x32, 0xCF}, {0x37, 0x08},
+    {0x0D, 0x01}, {0x12, 0x00}, {0x13, 0x10}, {0x32, 0xBF}, {0x37, 0x08},
 };
 
-constexpr uint8_t ES8311_VOL_MAX_REG = 0xCF;  // +16 dB, 0.5 dB/step (0xBF = 0 dB)
+// ES8311 DAC volume (register 0x32) is 0.5 dB/step: 0x00 = -95.5 dB,
+// 0xBF = 0 dB, 0xFF = +32 dB. The Waveshare demo uses esp_codec_dev's default
+// curve (-50..0 dB over 0..100 %) plus a +3.6 dB hardware-gain compensation
+// (20*log10(3.3/5.0)). That curve leaves 35 % at about -32 dB, which is
+// inaudible on this small speaker, so this port keeps the same register scale
+// but compresses the span to -35..0 dB: reg = 0x80 + 0.7 * percent.
+constexpr uint8_t ES8311_VOL_ZERO_PERCENT_REG = 0x80;
 
 uint32_t readLE32(const uint8_t* p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -215,9 +221,13 @@ void AudioManager::setVolume(uint8_t percent) {
   const auto& cfg = BoardConfig::ACTIVE.audio;
   if (cfg.codecAddr == 0) return;
   if (isEs8311(cfg.output)) {
-    // Single DAC volume register, 0.5 dB/step; full scale matches the init
-    // value M5 ships for this speaker (+16 dB).
-    codecWrite(0x32, (uint8_t)((uint16_t)percent * ES8311_VOL_MAX_REG / 100));
+    // Perceived level, not a raw register position: 0 mutes, 1..100 % spans
+    // -35..0 dB so the lower half stays usable on the small speaker. The vendor
+    // curve and the +3.6 dB hardware compensation are folded into the scale;
+    // 100 % lands on 0xC6, the demo's effective full-scale register.
+    codecWrite(0x32, percent == 0
+                         ? 0x00
+                         : static_cast<uint8_t>(ES8311_VOL_ZERO_PERCENT_REG + (percent * 7) / 10));
     return;
   }
   const uint8_t reg = (uint8_t)((uint16_t)percent * ES8388_VOL_MAX_REG / 100);
