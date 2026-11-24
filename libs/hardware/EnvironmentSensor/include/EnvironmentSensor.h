@@ -1,12 +1,13 @@
 #pragma once
 
-// FreeInk temperature + humidity sensor (Sensirion SHT40).
+// FreeInk temperature + humidity sensor (Sensirion SHT40 or SHTC3).
 //
 // Reads ambient temperature (°C) and relative humidity (%) from the I2C sensor
 // described by BoardConfig::ACTIVE.sensors (tempHumidityAddr / sensor bus).
-// Dependency-free Wire access, mirroring BatteryMonitor. Boards without the
-// sensor (FREEINK_CAP_TEMP_HUMIDITY off, or tempHumidityAddr == 0) link stub
-// bodies and present() returns false.
+// The part is selected by address: 0x44 = SHT40, 0x70 = SHTC3. Dependency-free
+// Wire access, mirroring BatteryMonitor. Boards without the sensor
+// (FREEINK_CAP_TEMP_HUMIDITY off, or tempHumidityAddr == 0) link stub bodies
+// and present() returns false.
 
 #include <Arduino.h>
 

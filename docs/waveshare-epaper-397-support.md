@@ -122,5 +122,7 @@ Bring-up on a unit, reading an EPUB end to end:
   turn measures `wait=407ms` (BW waveform) + `gray_display=226ms` against
   `display=24ms` of actual SPI traffic, so a 40 MHz clock would save ~10 ms of
   910. The panel's waveforms are the floor here, not the bus.
-* SHTC3 has no `EnvironmentSensor` backend yet (`tempHumidityAddr` is left 0), and
-  the ES8311 codec / NS4150B amp are wired but unused (`NO_AUDIO`).
+* SHTC3 is enabled through `EnvironmentSensor` (`tempHumidityAddr = 0x70`, which
+  selects the SHTC3 path over the SHT40's `0x44`); it surfaces as ambient
+  temperature/humidity rows in Settings → About and as the "Indoor climate"
+  standby face. The ES8311 codec / NS4150B amp are wired but unused (`NO_AUDIO`).

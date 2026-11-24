@@ -408,7 +408,7 @@
    FREEINK_DEVICE_READPICO || FREEINK_DEVICE_WS397 || FREEINK_DEVICE_PICCO)
 #endif
 #ifndef FREEINK_CAP_TEMP_HUMIDITY
-#define FREEINK_CAP_TEMP_HUMIDITY (FREEINK_DEVICE_STICKY)
+#define FREEINK_CAP_TEMP_HUMIDITY (FREEINK_DEVICE_STICKY || FREEINK_DEVICE_WAVESHARE_EPAPER_397)
 #endif
 #ifndef FREEINK_CAP_IMU
 #define FREEINK_CAP_IMU                                                                                          \
@@ -849,7 +849,7 @@ struct SensorsConfig {
   int8_t i2cScl;
   uint32_t i2cHz;
   uint8_t rtcAddr;           // PCF8563 = 0x51, DS3231 = 0x68; 0 = none
-  uint8_t tempHumidityAddr;  // SHT40 = 0x44; 0 = none
+  uint8_t tempHumidityAddr;  // Sensirion SHT40 = 0x44; SHTC3 = 0x70; 0 = none
   uint8_t imuAddr;           // LSM6DS3TR-C = 0x6A, QMI8658 = 0x6B/0x6A, BMI270 = 0x68/0x69; 0 = none
   uint8_t i2cBus = 0;        // 0 = Wire, 1 = Wire1 on multi-bus SoCs
   RtcType rtcType = RtcType::None;
@@ -1693,7 +1693,7 @@ constexpr BoardProfile WS_EPAPER_397 = {
     {41, 42, 400000, 0x34, 0, 0, GaugeType::Axp2101},
     {MicInput::None, PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED, true},
     // Same I2C bus: PCF85063 RTC (0x51) and QMI8658 IMU (0x6B, probed 0x6A too).
-    // The SHTC3 (0x70) has no EnvironmentSensor backend yet, so it stays 0.
+    // The SHTC3 stays off for this variant; WAVESHARE_EPAPER_397 enables it.
     {41, 42, 400000, 0x51, 0, 0x6B, 0, RtcType::Pcf85063, ImuType::Qmi8658}};
 
 // Metalio E-Ink 4: pin mapping follows metalio-hw-test v2.0.51 config.h.
@@ -2077,7 +2077,7 @@ constexpr BoardProfile WAVESHARE_EPAPER_397 = {
     NO_GAUGE,
     // ES8311 ADC -> ESP32 I2S DIN (vendor board_cfg: i2s din 21).
     {MicInput::I2sCodec, PIN_UNASSIGNED, 21, PIN_UNASSIGNED, true},
-    {41, 42, 400000, 0x51, 0, 0x6A, 0, RtcType::Pcf85063, ImuType::Qmi8658},
+    {41, 42, 400000, 0x51, 0x70, 0x6A, 0, RtcType::Pcf85063, ImuType::Qmi8658},
     1.0f,
     {}};
 

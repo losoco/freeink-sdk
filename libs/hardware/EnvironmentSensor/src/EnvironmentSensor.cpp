@@ -15,6 +15,17 @@ constexpr uint8_t CMD_MEASURE_HIGH_PRECISION = 0xFD;
 constexpr uint8_t CMD_SOFT_RESET = 0x94;
 constexpr uint32_t MEASURE_DELAY_MS = 10;  // high-precision conversion time (~8.3 ms max)
 
+// The two supported parts are distinguished by I2C address.
+constexpr uint8_t ADDR_SHT4X = 0x44;
+constexpr uint8_t ADDR_SHTC3 = 0x70;
+
+// SHTC3 commands (datasheet). 16-bit, unlike the SHT40's single byte.
+constexpr uint16_t SHTC3_WAKE = 0x3517;
+constexpr uint16_t SHTC3_SOFT_RESET = 0x805D;
+constexpr uint16_t SHTC3_MEASURE_T_FIRST = 0x7866;  // polling mode, no clock stretching
+constexpr uint32_t SHTC3_MEASURE_DELAY_MS = 13;     // normal-mode conversion (~12.1 ms)
+constexpr uint32_t SHTC3_WAKE_DELAY_US = 240;
+
 bool g_wireReady[2] = {false, false};
 TwoWire& sensorWire() {
   const auto& s = BoardConfig::ACTIVE.sensors;
@@ -47,6 +58,15 @@ bool sendCommand(uint8_t addr, uint8_t cmd) {
   return wire.endTransmission() == 0;
 }
 
+bool sendCommand16(uint8_t addr, uint16_t cmd) {
+  ensureWire();
+  auto& wire = sensorWire();
+  wire.beginTransmission(addr);
+  wire.write(static_cast<uint8_t>(cmd >> 8));
+  wire.write(static_cast<uint8_t>(cmd & 0xFF));
+  return wire.endTransmission() == 0;
+}
+
 // Sensirion CRC-8: polynomial 0x31, init 0xFF, over the two data bytes.
 uint8_t crc8(uint8_t msb, uint8_t lsb) {
   uint8_t crc = 0xFF;
@@ -66,6 +86,16 @@ bool EnvironmentSensor::begin() {
   const auto& s = BoardConfig::ACTIVE.sensors;
   if (s.i2cSda < 0 || s.i2cScl < 0 || s.i2cHz == 0) return false;
   ensureWire();
+  if (addr == ADDR_SHTC3) {
+    // The SHTC3 boots asleep and takes two-byte commands.
+    if (!sendCommand16(addr, SHTC3_WAKE)) return false;
+    delayMicroseconds(SHTC3_WAKE_DELAY_US);
+    if (!sendCommand16(addr, SHTC3_SOFT_RESET)) return false;
+    delay(2);
+    begun_ = true;
+    return true;
+  }
+  if (addr != ADDR_SHT4X) return false;
   if (!sendCommand(addr, CMD_SOFT_RESET)) return false;  // also probes the ACK
   delay(2);                                              // soft-reset settle (~1 ms)
   begun_ = true;
@@ -75,8 +105,17 @@ bool EnvironmentSensor::begin() {
 bool EnvironmentSensor::read(float& tempC, float& humidityPct) {
   const uint8_t addr = BoardConfig::ACTIVE.sensors.tempHumidityAddr;
   if (!begun_ || addr == 0) return false;
-  if (!sendCommand(addr, CMD_MEASURE_HIGH_PRECISION)) return false;
-  delay(MEASURE_DELAY_MS);
+  const bool shtc3 = addr == ADDR_SHTC3;
+  if (shtc3) {
+    // Every SHTC3 measurement returns the part to sleep, so wake it each time.
+    if (!sendCommand16(addr, SHTC3_WAKE)) return false;
+    delayMicroseconds(SHTC3_WAKE_DELAY_US);
+    if (!sendCommand16(addr, SHTC3_MEASURE_T_FIRST)) return false;
+    delay(SHTC3_MEASURE_DELAY_MS);
+  } else {
+    if (!sendCommand(addr, CMD_MEASURE_HIGH_PRECISION)) return false;
+    delay(MEASURE_DELAY_MS);
+  }
 
   auto& wire = sensorWire();
   if (wire.requestFrom(addr, static_cast<uint8_t>(6), static_cast<uint8_t>(true)) < 6) return false;
@@ -86,8 +125,12 @@ bool EnvironmentSensor::read(float& tempC, float& humidityPct) {
 
   const uint16_t tRaw = static_cast<uint16_t>(b[0] << 8 | b[1]);
   const uint16_t rhRaw = static_cast<uint16_t>(b[3] << 8 | b[4]);
-  tempC = -45.0f + 175.0f * (static_cast<float>(tRaw) / 65535.0f);
-  float rh = -6.0f + 125.0f * (static_cast<float>(rhRaw) / 65535.0f);
+  // SHT4x scales 16-bit counts by 65535, the SHTC3 by 65536, and their humidity
+  // transfer functions differ (SHT4x is linearised around -6 %RH).
+  const float scale = shtc3 ? 65536.0f : 65535.0f;
+  tempC = -45.0f + 175.0f * (static_cast<float>(tRaw) / scale);
+  float rh = shtc3 ? 100.0f * (static_cast<float>(rhRaw) / scale)
+                   : -6.0f + 125.0f * (static_cast<float>(rhRaw) / scale);
   if (rh < 0.0f) rh = 0.0f;
   if (rh > 100.0f) rh = 100.0f;
   humidityPct = rh;
