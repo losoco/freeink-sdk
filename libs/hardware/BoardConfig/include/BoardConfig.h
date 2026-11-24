@@ -411,8 +411,10 @@
 #define FREEINK_CAP_TEMP_HUMIDITY (FREEINK_DEVICE_STICKY)
 #endif
 #ifndef FREEINK_CAP_IMU
-#define FREEINK_CAP_IMU \
-  (FREEINK_DEVICE_X3 || FREEINK_DEVICE_STICKY || FREEINK_DEVICE_X4CLASSIC || FREEINK_DEVICE_READPICO || FREEINK_DEVICE_WS397 || FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_PICCO || FREEINK_DEVICE_PAPERMONO)
+#define FREEINK_CAP_IMU                                                                                          \
+  (FREEINK_DEVICE_X3 || FREEINK_DEVICE_STICKY || FREEINK_DEVICE_X4CLASSIC || FREEINK_DEVICE_READPICO ||           \
+   FREEINK_DEVICE_WS397 || FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_PICCO || FREEINK_DEVICE_PAPERMONO ||     \
+   FREEINK_DEVICE_WAVESHARE_EPAPER_397)
 #endif
 // LEDC PWM buzzer (tone beeper). The Buzzer lib drives the AudioConfig.buzzer
 // pin; on for boards that wire one (Sticky GPIO48, Murphy GPIO46, PaperS3
@@ -2075,7 +2077,7 @@ constexpr BoardProfile WAVESHARE_EPAPER_397 = {
     NO_GAUGE,
     // ES8311 ADC -> ESP32 I2S DIN (vendor board_cfg: i2s din 21).
     {MicInput::I2sCodec, PIN_UNASSIGNED, 21, PIN_UNASSIGNED, true},
-    {41, 42, 400000, 0x51, 0, 0, 0, RtcType::Pcf85063, ImuType::None},
+    {41, 42, 400000, 0x51, 0, 0x6A, 0, RtcType::Pcf85063, ImuType::Qmi8658},
     1.0f,
     {}};
 
