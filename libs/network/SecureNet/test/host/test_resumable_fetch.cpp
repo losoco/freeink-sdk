@@ -22,8 +22,14 @@ void SecureClient::flush() {}
 void SecureClient::stop() {}
 uint8_t SecureClient::connected() { return 0; }
 bool SecureClient::tls13Available() { return false; }
-// The plain-http path checks hostResolves(); tests flip dnsWorks.
+// The plain-http path resolves via resolveHostIPv4(); tests flip dnsWorks.
 bool dnsWorks = true;
+bool resolveHostIPv4(const char* host, IPAddress& out) {
+  if (!dnsWorks) return false;
+  lastResolvedHost() = host;
+  out = IPAddress();
+  return true;
+}
 bool hostResolves(const char*) { return dnsWorks; }
 }  // namespace freeink
 

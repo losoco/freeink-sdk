@@ -1,6 +1,10 @@
 #include "SecureClient.h"
 
 #include <Network.h>
+#include <lwip/netdb.h>
+#include <lwip/sockets.h>
+
+#include <cstring>
 
 // wolfSSL is only pulled in when explicitly enabled. This keeps the default SDK
 // build free of the wolfSSL dependency while leaving a single, well-defined
@@ -68,7 +72,7 @@ bool isWantIo(const int err) {
 }
 }  // namespace
 
-int SecureClient::connectWithMethod(const char* host, uint16_t port, void* method, const char* label) {
+int SecureClient::connectWithMethod(const char* host, IPAddress ip, uint16_t port, void* method, const char* label) {
 #if defined(FREEINK_WOLFSSL_DEBUG)
   // Routes wolfSSL's internal trace through wolfSSL_Arduino_Serial_Print (the
   // application provides that hook). Shows exactly where a handshake stalls.
@@ -84,7 +88,7 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   if (abortRequested()) return 0;
   _transport.setConnectionTimeout(timeoutMs);
   _tcpConnected = false;
-  if (!_transport.connect(host, port)) {
+  if (!_transport.connect(ip, port)) {
     if (Serial) Serial.printf("[SecureClient] TCP connect failed (%s): %s:%u\n", label, host, port);
     return 0;
   }
@@ -210,12 +214,13 @@ bool SecureClient::abortRequested() {
 int SecureClient::connect(const char* host, uint16_t port) {
   _aborted = false;
   stop();
-  if (abortRequested() || !hostResolves(host)) return 0;
+  IPAddress ip;
+  if (abortRequested() || !resolveHostIPv4(host, ip)) return 0;
   // Negotiate the highest mutually supported version rather than pinning TLS 1.3:
   // self-hosted / Let's Encrypt nginx often tops out at TLS 1.2, and a 1.3-only
   // client fails those handshakes outright. v23 still selects 1.3 when the peer
   // offers it (WOLFSSL_TLS13 is enabled) and falls back to 1.2 otherwise.
-  if (connectWithMethod(host, port, wolfSSLv23_client_method(), "auto")) return 1;
+  if (connectWithMethod(host, ip, port, wolfSSLv23_client_method(), "auto")) return 1;
   // Only a failed handshake can be a TLS version problem; don't retry a dead host.
   if (_aborted || !_tcpConnected) return 0;
 
@@ -223,7 +228,7 @@ int SecureClient::connect(const char* host, uint16_t port) {
   // and abort with a fatal handshake_failure alert. Retry with an explicit
   // TLS 1.2 ClientHello before giving up.
   if (Serial) Serial.println("[SecureClient] retrying with TLS 1.2-only handshake");
-  return connectWithMethod(host, port, wolfTLSv1_2_client_method(), "tls1.2");
+  return connectWithMethod(host, ip, port, wolfTLSv1_2_client_method(), "tls1.2");
 }
 
 int SecureClient::connect(IPAddress ip, uint16_t port) {
@@ -296,11 +301,28 @@ uint8_t SecureClient::connected() { return 0; }
 
 #endif
 
+bool resolveHostIPv4(const char* host, IPAddress& out) {
+  if (!host || host[0] == '\0') return false;
+  // Fast path for IPv4 literals; avoids a netconn round-trip for direct IPs.
+  if (out.fromString(host)) return true;
+  struct addrinfo hints;
+  std::memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo* res = nullptr;
+  if (lwip_getaddrinfo(host, nullptr, &hints, &res) != 0 || res == nullptr) {
+    if (Serial) Serial.printf("[SecureNet] DNS lookup failed: %s\n", host);
+    return false;
+  }
+  const auto* addr = reinterpret_cast<const struct sockaddr_in*>(res->ai_addr);
+  out = IPAddress(addr->sin_addr.s_addr);
+  lwip_freeaddrinfo(res);
+  return true;
+}
+
 bool hostResolves(const char* host) {
   IPAddress ip;
-  if (Network.hostByName(host, ip) == 1) return true;
-  if (Serial) Serial.printf("[SecureNet] DNS lookup failed: %s\n", host);
-  return false;
+  return resolveHostIPv4(host, ip);
 }
 
 // --- transport-agnostic single-byte helpers (shared) ---

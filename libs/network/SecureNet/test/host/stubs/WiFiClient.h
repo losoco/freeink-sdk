@@ -24,9 +24,23 @@ struct FakeNet {
   }
 };
 
+inline std::string& lastResolvedHost() {
+  static std::string host;
+  return host;
+}
+
 class WiFiClient : public Client {
  public:
-  int connect(IPAddress, uint16_t) override { return 0; }
+  int connect(IPAddress, uint16_t) override {
+    if (FakeNet::replies().empty()) return 0;
+    FakeNet::hosts().push_back(lastResolvedHost());
+    reply_ = FakeNet::replies().front();
+    FakeNet::replies().pop_front();
+    pos_ = 0;
+    open_ = true;
+    FakeNet::requests().emplace_back();
+    return 1;
+  }
   int connect(const char* host, uint16_t) override {
     if (FakeNet::replies().empty()) return 0;
     FakeNet::hosts().push_back(host);

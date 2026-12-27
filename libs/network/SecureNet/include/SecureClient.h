@@ -27,9 +27,13 @@
 
 namespace freeink {
 
+// Resolve `host` (name or IPv4 literal) through the lwIP socket layer.
+// Never use Network::hostByName()/WiFiClient::connect(host) from the app task:
+// Arduino's hostByName calls dns_clear_cache() without the TCP/IP core lock and
+// can assert inside pending DNS callbacks (e.g. SNTP) — "Required to lock TCPIP
+// core functionality!". lwip_getaddrinfo posts to the tcpip thread instead.
+bool resolveHostIPv4(const char* host, IPAddress& out);
 // True when `host` (a name or an IP literal) resolves; logs a failure.
-// Arduino-ESP32 3.3.x NetworkClient::connect(host) treats a failed lookup as
-// success and waits out the connect timeout on 0.0.0.0, so check this first.
 bool hostResolves(const char* host);
 
 class SecureClient : public Client {
@@ -89,7 +93,7 @@ class SecureClient : public Client {
   static bool tls13Available();
 
  private:
-  int connectWithMethod(const char* host, uint16_t port, void* method, const char* label);
+  int connectWithMethod(const char* host, IPAddress ip, uint16_t port, void* method, const char* label);
 
   // Polls _shouldAbort and latches _aborted so callers can tell a cancel from
   // a failure after connect() returns 0.

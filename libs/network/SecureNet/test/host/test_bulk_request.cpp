@@ -45,6 +45,11 @@ void SecureClient::stop() {
 }
 uint8_t SecureClient::connected() { return _transport.connected(); }
 bool SecureClient::tls13Available() { return true; }
+bool resolveHostIPv4(const char* host, IPAddress& out) {
+  lastResolvedHost() = host;
+  out = IPAddress();
+  return true;
+}
 bool hostResolves(const char*) { return true; }
 }  // namespace freeink
 
