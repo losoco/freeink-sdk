@@ -660,6 +660,14 @@ void AudioManager::taskLoop() {
   size_t consumed = 0;
   bool draining = false;
   uint8_t drainBuffers = 0;
+  // WM8978 starts from an idle DAC: jumping straight into a non-zero PCM
+  // sample pops. Ramp the first ~20 ms so playback always starts from zero.
+  const int fadeFrames = static_cast<int>(wav_.sampleRate) / 50;
+  int fadePos = 0;
+  // Last stereo sample sent, used to ramp down to zero when stopping/EOF so
+  // cutting the stream (or muting the DAC right after) cannot pop.
+  int16_t lastL = 0;
+  int16_t lastR = 0;
   for (;;) {
     PlaybackState state = playbackState_.load(std::memory_order_acquire);
     if (state == PlaybackState::RestartPending) {
@@ -670,6 +678,9 @@ void AudioManager::taskLoop() {
         consumed = 0;
         draining = false;
         drainBuffers = 0;
+        fadePos = 0;
+        lastL = 0;
+        lastR = 0;
         PlaybackState pending = PlaybackState::RestartPending;
         playbackState_.compare_exchange_strong(pending, PlaybackState::Playing, std::memory_order_acq_rel,
                                                std::memory_order_acquire);
@@ -691,9 +702,20 @@ void AudioManager::taskLoop() {
         }
         continue;
       }
+      size_t drainBytes = sizeof(outBuf);
       memset(outBuf, 0, sizeof(outBuf));
+      if (drainBuffers == 0 && fadeFrames > 0 && (lastL != 0 || lastR != 0)) {
+        // ~20 ms ramp from the last played sample value down to zero.
+        for (int i = 0; i < fadeFrames; ++i) {
+          outBuf[i * 2] = static_cast<int16_t>((static_cast<int32_t>(lastL) * (fadeFrames - i)) / fadeFrames);
+          outBuf[i * 2 + 1] = static_cast<int16_t>((static_cast<int32_t>(lastR) * (fadeFrames - i)) / fadeFrames);
+        }
+        drainBytes = static_cast<size_t>(fadeFrames) * 4;
+        lastL = 0;
+        lastR = 0;
+      }
       size_t written = 0;
-      if (i2s_channel_write(tx, outBuf, sizeof(outBuf), &written, pdMS_TO_TICKS(200)) != ESP_OK) {
+      if (i2s_channel_write(tx, outBuf, drainBytes, &written, pdMS_TO_TICKS(200)) != ESP_OK) {
         playbackState_.store(PlaybackState::Stopping, std::memory_order_release);
         break;
       }
@@ -751,10 +773,26 @@ void AudioManager::taskLoop() {
       outBytes = (size_t)n;
     }
 
+    if (fadePos < fadeFrames) {
+      const int frames = static_cast<int>(outBytes / 4);
+      for (int i = 0; i < frames; ++i) {
+        int gain = fadePos + i + 1;
+        if (gain > fadeFrames) gain = fadeFrames;
+        outBuf[i * 2] = static_cast<int16_t>((static_cast<int32_t>(outBuf[i * 2]) * gain) / fadeFrames);
+        outBuf[i * 2 + 1] = static_cast<int16_t>((static_cast<int32_t>(outBuf[i * 2 + 1]) * gain) / fadeFrames);
+      }
+      fadePos += frames;
+    }
+
     size_t written = 0;
     if (i2s_channel_write(tx, outBuf, outBytes, &written, pdMS_TO_TICKS(1000)) != ESP_OK) {
       playbackState_.store(PlaybackState::Stopping, std::memory_order_release);
       break;
+    }
+    const int writtenFrames = static_cast<int>(outBytes / 4);
+    if (writtenFrames > 0) {
+      lastL = outBuf[(writtenFrames - 1) * 2];
+      lastR = outBuf[(writtenFrames - 1) * 2 + 1];
     }
   }
 
