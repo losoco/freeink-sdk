@@ -801,10 +801,31 @@ void InputManager::updateFunctionMultiGesture(const unsigned long currentTime) {
   const auto state = functionButtonGesture.update(raw, currentTime);
   const uint8_t auxiliaryState = s_buttonHook ? s_buttonHook() : 0;
   applyStateChange(state.down | auxiliaryState, currentTime);
-  physicalPressedEvents =
-      state.physicalPressed | (pressedEvents & (1u << BTN_POWER));
   pressedEvents |= state.pressed;
   releasedEvents |= state.released;
+
+  // GPIO0 is repurposed as the external WM8978 I2S1 MCLK on this board, so the
+  // raw Back bit no longer exists. A side-Power short click becomes Back:
+  // emit a one-frame press+release pair (the same click shape the gesture
+  // engine uses) and hide the Power edges so activities stop seeing a Power
+  // short-press action. The BTN_POWER bit stays in currentState, so
+  // isPressed(BTN_POWER)/getPowerButtonHeldTime() still drive main.cpp's hold-
+  // to-sleep path; a release past the click window emits nothing.
+  constexpr unsigned long POWER_BACK_CLICK_MAX_MS = 400;
+  const bool powerReleased =
+      (releasedEvents & static_cast<uint8_t>(1u << BTN_POWER)) != 0;
+  const unsigned long powerHeldMs =
+      powerButtonPressFinish - powerButtonPressStart;
+  physicalPressedEvents = state.physicalPressed;
+  pressedEvents &= static_cast<uint8_t>(~(1u << BTN_POWER));
+  releasedEvents &= static_cast<uint8_t>(~(1u << BTN_POWER));
+  if (powerReleased && powerHeldMs <= POWER_BACK_CLICK_MAX_MS) {
+    pressedEvents |= static_cast<uint8_t>(1u << BTN_BACK);
+    releasedEvents |= static_cast<uint8_t>(1u << BTN_BACK);
+    physicalPressedEvents |= static_cast<uint8_t>(1u << BTN_BACK);
+    buttonPressStart = powerButtonPressStart;
+    buttonPressFinish = powerButtonPressFinish;
+  }
 
   const uint8_t direction =
       Gesture::LEFT | Gesture::RIGHT | Gesture::UP | Gesture::DOWN;

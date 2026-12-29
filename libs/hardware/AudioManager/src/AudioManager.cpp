@@ -84,12 +84,72 @@ bool isEs8311(BoardConfig::AudioOutput output) {
          output == BoardConfig::AudioOutput::I2sEs8311Mclk16k;
 }
 
+bool isWm8978(BoardConfig::AudioOutput output) {
+  return output == BoardConfig::AudioOutput::I2sWm8978;
+}
+
+// WM8978 uses 9-bit registers on 2-wire: the first control byte is
+// (register << 1) | data[8], followed by data[7:0]. ES8311/ES8388 are 8-bit.
+bool wm8978Write(uint8_t reg, uint16_t value) {
+  const auto& cfg = BoardConfig::ACTIVE.audio;
+  Wire.beginTransmission(cfg.codecAddr);
+  Wire.write(static_cast<uint8_t>((reg << 1) | ((value >> 8) & 0x01)));
+  Wire.write(static_cast<uint8_t>(value & 0xFF));
+  return Wire.endTransmission() == 0;
+}
+
+// Output volume for an external WM8978. R52/R53 drive LOUT1/ROUT1 (headphone),
+// R54/R55 drive LOUT2/ROUT2 (BTL speaker); 0..63 is 1 dB/step below 0x39 (0 dB),
+// bit 6 (0x40) mutes, and R53/R55 bit 8 latches the pair. 0 % mutes, otherwise
+// map 1..100 % across 1..63.
+void wm8978ApplyVolume(uint8_t percent) {
+  const uint8_t level = percent == 0 ? 0x40 : static_cast<uint8_t>(1 + (percent * 62) / 100);
+  wm8978Write(52, level);
+  wm8978Write(53, static_cast<uint16_t>(level | (1u << 8)));
+  wm8978Write(54, level);
+  wm8978Write(55, static_cast<uint16_t>(level | (1u << 8)));
+}
+
+// Playback bring-up matching the 极客科技 ST-WM8978 reference example
+// (WM8978_Init + ADDA_Cfg(1,0) + Input_Cfg(0,0,0) + Output_Cfg(1,0)):
+// enable VMID/bias, LOUT1/ROUT1 + mixer outputs, Philips 16-bit I2S
+// (16-bit data on 32fs BCLK also verified working on hardware), external
+// 256fs MCLK (no PLL), DAC/ADC 128x oversampling, INVROUT2 for the BTL
+// speaker pad, then DACL/DACR and the output mixers. Volume defaults to
+// 0 dB here; setVolume() overrides it.
+struct WmRegVal {
+  uint8_t reg;
+  uint16_t val;
+};
+constexpr WmRegVal WM8978_INIT[] = {
+    {1, 0x01B},   // MICEN + BIASEN + VMIDSEL 5k
+    {2, 0x1B0},   // ROUT1/LOUT1 + BOOSTENR/BOOSTENL
+    {3, 0x06C},   // LOUT2/ROUT2 + LMIX/RMIX enable
+    {4, 0x010},   // I2S Philips, 16-bit data length
+    {6, 0x000},   // MCLK from external pin (256*fs), no PLL, divide 1
+    {10, 0x008},  // DAC 128x oversampling
+    {14, 0x008},  // ADC 128x oversampling
+    {43, 0x010},  // INVROUT2 for the BTL speaker output
+    {44, 0x000},  // Input_Cfg(0,0,0): all analogue inputs off
+    {47, 0x100},  // PGABOOSTL (kept after clearing LineIn/AUX gain)
+    {48, 0x100},  // PGABOOSTR
+    {49, 0x002},  // thermal shutdown enable
+    {50, 0x001},  // LOUT1 mixer: DAC enabled, 0 dB
+    {51, 0x001},  // ROUT1 mixer: DAC enabled, 0 dB
+    {3, 0x06F},   // DACL/DACR enable (R3 bits 0-1)
+    {52, 0x039},  // LOUT1 0 dB
+    {53, 0x139},  // ROUT1 0 dB + HPVU
+    {54, 0x039},  // LOUT2 0 dB
+    {55, 0x139},  // ROUT2 0 dB + SPKVU
+};
+
 }  // namespace
 
 bool AudioManager::present() const {
   return BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::I2sEs8388 ||
          isEs8311(BoardConfig::ACTIVE.audio.output) ||
-         BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::I2sDac;
+         BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::I2sDac ||
+         isWm8978(BoardConfig::ACTIVE.audio.output);
 }
 
 bool AudioManager::codecWrite(uint8_t reg, uint8_t value) {
@@ -114,6 +174,22 @@ uint8_t AudioManager::codecRead(uint8_t reg) {
 bool AudioManager::codecInit() {
   const auto& cfg = BoardConfig::ACTIVE.audio;
   if (cfg.codecAddr == 0) return true;  // plain I2S DAC, nothing to configure
+
+  if (isWm8978(cfg.output)) {
+    Wire.begin(cfg.codecSda, cfg.codecScl, CODEC_I2C_HZ);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      bool ok = wm8978Write(0, 0x000);  // software reset
+      for (size_t i = 0; ok && i < sizeof(WM8978_INIT) / sizeof(WM8978_INIT[0]); ++i) {
+        ok = wm8978Write(WM8978_INIT[i].reg, WM8978_INIT[i].val);
+      }
+      if (ok) {
+        codecRate_ = 0;  // slave mode with MCLK = 256*fs: rate-agnostic
+        return true;
+      }
+      delay(100);
+    }
+    return false;
+  }
 
   const RegVal* seq;
   size_t seqLen;
@@ -161,6 +237,25 @@ bool AudioManager::codecInit() {
 // sound feedback keeps its original clocking; this only adds the other rates.
 bool AudioManager::codecConfigureRate(uint32_t sampleRate) {
   const auto& cfg = BoardConfig::ACTIVE.audio;
+  if (isWm8978(cfg.output)) {
+    if (codecRate_ == sampleRate) return true;
+    // R7 SR[2:0] (bits 3:1) selects the digital filter coefficient set:
+    // 000=48k, 001=32k, 010=24k, 011=16k, 100=12k, 101=8k. 44.1k/22.05k/11.025k
+    // use the nearest supported set as required by the datasheet.
+    uint16_t sr = 0;
+    if (sampleRate >= 44100) sr = 0;
+    else if (sampleRate >= 32000) sr = 1;
+    else if (sampleRate >= 22050) sr = 2;
+    else if (sampleRate >= 16000) sr = 3;
+    else if (sampleRate >= 11025) sr = 4;
+    else sr = 5;
+    if (!wm8978Write(7, static_cast<uint16_t>(sr << 1))) {
+      codecRate_ = 0;
+      return false;
+    }
+    codecRate_ = sampleRate;
+    return true;
+  }
   if (cfg.output != BoardConfig::AudioOutput::I2sEs8311Mclk16k) return true;
   if (codecRate_ == sampleRate) return true;
 
@@ -200,7 +295,7 @@ bool AudioManager::begin() {
     delay(10);  // codec rail ramp before the first I2C access
   }
 
-  if (cfg.output == BoardConfig::AudioOutput::I2sEs8311Mclk16k && !ensureI2s(16000)) {
+  if ((cfg.output == BoardConfig::AudioOutput::I2sEs8311Mclk16k || isWm8978(cfg.output)) && !ensureI2s(16000)) {
     log_e("audio mclk setup failed");
     rollbackBegin();
     return false;
@@ -219,6 +314,11 @@ void AudioManager::setVolume(uint8_t percent) {
   if (percent > 100) percent = 100;
   const auto& cfg = BoardConfig::ACTIVE.audio;
   if (cfg.codecAddr == 0) return;
+  volumePercent_ = percent;
+  if (isWm8978(cfg.output)) {
+    wm8978ApplyVolume(percent);
+    return;
+  }
   if (isEs8311(cfg.output)) {
     // Perceived level, not a raw register position: 0 mutes, 1..100 % spans
     // -35..0 dB so the lower half stays usable on the small speaker. The vendor
@@ -241,6 +341,19 @@ void AudioManager::setVolume(uint8_t percent) {
 void AudioManager::codecMute(bool mute) {
   const auto& cfg = BoardConfig::ACTIVE.audio;
   if (cfg.codecAddr == 0) return;
+  if (isWm8978(cfg.output)) {
+    // Mute via the output volume registers (bit 6) on both HP and speaker
+    // pairs; unmute restores the level last programmed by setVolume().
+    if (mute) {
+      wm8978Write(52, 0x040);
+      wm8978Write(53, 0x140);
+      wm8978Write(54, 0x040);
+      wm8978Write(55, 0x140);
+    } else {
+      wm8978ApplyVolume(volumePercent_);
+    }
+    return;
+  }
   if (isEs8311(cfg.output)) {
     codecWrite(0x31, mute ? 0x60 : 0x00);  // DAC_MUTE bits
   } else {
@@ -251,7 +364,9 @@ void AudioManager::codecMute(bool mute) {
 void AudioManager::setAmp(bool on) {
   const auto& cfg = BoardConfig::ACTIVE.audio;
   if (cfg.ampEnable == BoardConfig::PIN_UNASSIGNED) return;
-  digitalWrite(cfg.ampEnable, on ? HIGH : LOW);
+  // The external WM8978 drives its own speaker/headphone outputs; keep the
+  // on-board NS4150B (ampEnable) LOW so it stays silent and noise-free.
+  digitalWrite(cfg.ampEnable, (!isWm8978(cfg.output) && on) ? HIGH : LOW);
 }
 
 void AudioManager::rollbackBegin() {
@@ -274,6 +389,9 @@ void AudioManager::powerDown() {
     if (cfg.enable != BoardConfig::PIN_UNASSIGNED) {
       digitalWrite(cfg.enable, cfg.enableActiveHigh ? LOW : HIGH);
     }
+  } else if (isWm8978(cfg.output)) {
+    setAmp(false);
+    wm8978Write(0, 0x000);  // software reset powers the external codec down
   } else if (cfg.codecAddr != 0) {
     codecWrite(0x02, 0xff);  // ES8388 CHIPPOWER: everything off
   }
@@ -341,7 +459,11 @@ bool AudioManager::ensureI2s(uint32_t sampleRate) {
     return true;
   }
 
-  i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  // External WM8978 uses I2S1 so the on-board ES8311 (I2S0) and its pins stay
+  // untouched; everything else keeps I2S0.
+  const i2s_port_t port =
+      isWm8978(cfg.output) ? I2S_NUM_1 : I2S_NUM_0;
+  i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(port, I2S_ROLE_MASTER);
   // Without auto_clear the DMA replays its last buffers on underrun — heard
   // as a looping stutter after playback stops.
   chanCfg.auto_clear = true;
@@ -646,7 +768,10 @@ void AudioManager::taskLoop() {
 }
 
 bool AudioManager::hasMic() const {
-  return BoardConfig::ACTIVE.mic.input == BoardConfig::MicInput::I2sCodec;
+  // The I2S codec ADC is the on-board ES8311; an external WM8978 output build
+  // leaves I2S0/ES8311 unused, so capture is unavailable there.
+  return BoardConfig::ACTIVE.mic.input == BoardConfig::MicInput::I2sCodec &&
+         isEs8311(BoardConfig::ACTIVE.audio.output);
 }
 
 bool AudioManager::codecStartAdc() {
@@ -716,7 +841,7 @@ void AudioManager::codecStopAdc() {
 bool AudioManager::beginCapture(uint32_t sampleRate, int8_t dinOverride) {
   const auto& cfg = BoardConfig::ACTIVE.audio;
   const auto& mic = BoardConfig::ACTIVE.mic;
-  if (mic.input != BoardConfig::MicInput::I2sCodec) {
+  if (mic.input != BoardConfig::MicInput::I2sCodec || isWm8978(cfg.output)) {
     log_e("board has no I2S codec microphone");
     return false;
   }

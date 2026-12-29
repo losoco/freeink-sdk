@@ -139,6 +139,7 @@ class AudioManager {
   // Codec clock rate currently programmed. 0 = codec clocks are rate-agnostic
   // (ES8311 deriving MCLK from BCLK, ES8388, plain I2S DAC) or not initialized.
   uint32_t codecRate_ = 0;
+  uint8_t volumePercent_ = 100;
 };
 
 }  // namespace freeink

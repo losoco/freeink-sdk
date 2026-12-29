@@ -583,7 +583,16 @@ enum class TouchController : uint8_t { None, Chsc6x, Gt911, Ft5x06, Gslx680, Ft6
 // recovered from the OEM firmware dump; see the consumer's audio notes.
 // M5 PaperColor ships an ES8311 mono codec + AW8737A speaker amp — the
 // contract comes from the official pin map and M5Unified's speaker bring-up.
-enum class AudioOutput : uint8_t { None, I2sDac, I2sEs8388, I2sEs8311, I2sEs8311Mclk16k, PwmBuzzer, MetalioModule };
+enum class AudioOutput : uint8_t {
+  None,
+  I2sDac,
+  I2sEs8388,
+  I2sEs8311,
+  I2sEs8311Mclk16k,
+  PwmBuzzer,
+  MetalioModule,
+  I2sWm8978  // external WM8978 codec on I2S1 (Waveshare 3.97 hardware mod)
+};
 
 // Optional addressable RGB LED strip. PaperColor has two RGB LEDs on GPIO21
 // behind the M5PM1 LDO3V3 RGB rail.
@@ -1064,8 +1073,19 @@ constexpr AudioConfig MURPHY_AUDIO = {AudioOutput::I2sEs8388, 40, 39, 41,   42, 
 constexpr AudioConfig M5_PAPERCOLOR_AUDIO = {
     AudioOutput::I2sEs8311, 40, 41, 38, PIN_UNASSIGNED, 45, true, 46, 3, 2, 0x18, PIN_UNASSIGNED};
 
+// Waveshare 3.97 with an external ST-WM8978 V1 on I2S1 (hardware mod, see
+// docs/经验/微雪3.97外接音频方案评估经验.md): BCLK=header TX/GPIO44,
+// LRCK=GP1/GPIO1, DOUT=header RX/GPIO43, MCLK=GPIO0 (BOOT pad repurposed),
+// codec I2C 0x1A on 41/42. On the schematic ESP_UART_TX is GPIO44 and
+// ESP_UART_RX is GPIO43 (the header TX/RX labels map to 44/43, not 43/44).
+// Hardware mods required: remove T1 (BSS138 next to the rotary knob) so
+// PWR_OUT/GP1 is no longer clamped, and remove C15 (100nF BOOT debounce cap on
+// GPIO0) which otherwise shorts the 11.2896 MHz MCLK to ground. Power is still
+// reported by the AXP2101, so the lost GPIO1 power-key input path is unused.
+// The on-board ES8311/NS4150B (I2S0, GPIO39 amp enable) is kept muted;
+// AudioManager holds GPIO39 LOW so the board amplifier cannot pick up noise.
 constexpr AudioConfig WAVESHARE_EPAPER_397_AUDIO = {
-    AudioOutput::I2sEs8311Mclk16k, 14, 47, 48, 13, PIN_UNASSIGNED, true, 39, 41, 42, 0x18, PIN_UNASSIGNED, 10};
+    AudioOutput::I2sWm8978, 44, 1, 43, 0, PIN_UNASSIGNED, true, 39, 41, 42, 0x1A, PIN_UNASSIGNED, 10};
 
 // Sticky has no output codec (PDM mic in only) — just the LEDC buzzer on GPIO48,
 // driven by the Buzzer lib. output=None so hasAudio() stays false; the buzzer
@@ -2063,7 +2083,10 @@ constexpr BoardProfile WAVESHARE_EPAPER_397 = {
     {11, 12, 10, 9, 46, 3, PIN_UNASSIGNED},
     20000000,
     {PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED, false, 0},
-    {0, 5, 4, 6, PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED, false},
+    // GPIO0 is the I2S1 MCLK for the external WM8978 now, so Back is no longer
+    // a physical input here; the side Power key's short click maps to Back in
+    // InputManager::updateFunctionMultiGesture().
+    {PIN_UNASSIGNED, 5, 4, 6, PIN_UNASSIGNED, PIN_UNASSIGNED, PIN_UNASSIGNED, false},
     PIN_UNASSIGNED,
     PIN_UNASSIGNED,
     1.0f,
@@ -2120,15 +2143,16 @@ static_assert(MURPHY_M4.sdmmc.clk == 16 && MURPHY_M4.sdmmc.cmd == 15 &&
 static_assert(WAVESHARE_EPAPER_397.displayWidth / 8 * WAVESHARE_EPAPER_397.displayHeight == 48000,
               "Waveshare 3.97 must use one 48,000-byte framebuffer");
 static_assert(WAVESHARE_EPAPER_397.sdmmc.busWidth == 4, "Waveshare 3.97 SD must use 4-bit SDMMC");
-static_assert(WAVESHARE_EPAPER_397.input.confirm == 5 && WAVESHARE_EPAPER_397.input.power == PIN_UNASSIGNED,
-              "Waveshare 3.97 GPIO5 must be confirm-only; power is reported by the AXP2101");
-static_assert(WAVESHARE_EPAPER_397.audio.output == AudioOutput::I2sEs8311Mclk16k &&
-                  WAVESHARE_EPAPER_397.audio.mclk == 13 && WAVESHARE_EPAPER_397.audio.bclk == 14 &&
-                  WAVESHARE_EPAPER_397.audio.lrclk == 47 && WAVESHARE_EPAPER_397.audio.dout == 48 &&
+static_assert(WAVESHARE_EPAPER_397.input.confirm == 5 && WAVESHARE_EPAPER_397.input.power == PIN_UNASSIGNED &&
+                  WAVESHARE_EPAPER_397.input.back == PIN_UNASSIGNED,
+              "Waveshare 3.97 GPIO5 is confirm-only, GPIO0 is I2S1 MCLK (no Back pin); power is reported by the AXP2101");
+static_assert(WAVESHARE_EPAPER_397.audio.output == AudioOutput::I2sWm8978 &&
+                  WAVESHARE_EPAPER_397.audio.mclk == 0 && WAVESHARE_EPAPER_397.audio.bclk == 44 &&
+                  WAVESHARE_EPAPER_397.audio.lrclk == 1 && WAVESHARE_EPAPER_397.audio.dout == 43 &&
                   WAVESHARE_EPAPER_397.audio.ampEnable == 39 && WAVESHARE_EPAPER_397.audio.codecSda == 41 &&
-                  WAVESHARE_EPAPER_397.audio.codecScl == 42 && WAVESHARE_EPAPER_397.audio.codecAddr == 0x18 &&
+                  WAVESHARE_EPAPER_397.audio.codecScl == 42 && WAVESHARE_EPAPER_397.audio.codecAddr == 0x1A &&
                   WAVESHARE_EPAPER_397.audio.ampSettleMs == 10,
-              "Waveshare 3.97 audio profile must match the ES8311/NS4150B wiring");
+              "Waveshare 3.97 audio profile must match the external WM8978 I2S1 wiring (MCLK=GPIO0)");
 
 // --- Xteink X4 Classic (X4C) — ESP32-S3, 800x480 EPD, no touch/frontlight ---
 // Recovered from the stock X4C image. It shares the X4 Pro display stack while
