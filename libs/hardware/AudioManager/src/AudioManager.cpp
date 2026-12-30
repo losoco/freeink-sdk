@@ -100,47 +100,26 @@ bool wm8978Write(uint8_t reg, uint16_t value) {
 
 // Output volume for an external WM8978. R52/R53 drive LOUT1/ROUT1 (headphone),
 // R54/R55 drive LOUT2/ROUT2 (BTL speaker); 0..63 is 1 dB/step below 0x39 (0 dB),
-// bit 6 (0x40) mutes, and R53/R55 bit 8 latches the pair. 0 % mutes, otherwise
-// map 1..100 % across 1..63.
+// bit 6 (0x40) mutes, bit 7 (0x80) makes gain/mute updates wait for a zero
+// crossing (avoids clicks), and R53/R55 bit 8 latches the pair. 0 % mutes,
+// otherwise map 1..100 % across 1..63.
 void wm8978ApplyVolume(uint8_t percent) {
-  const uint8_t level = percent == 0 ? 0x40 : static_cast<uint8_t>(1 + (percent * 62) / 100);
+  const uint8_t level =
+      static_cast<uint8_t>((percent == 0 ? 0x40 : (1 + (percent * 62) / 100)) | 0x80);
   wm8978Write(52, level);
   wm8978Write(53, static_cast<uint16_t>(level | (1u << 8)));
   wm8978Write(54, level);
   wm8978Write(55, static_cast<uint16_t>(level | (1u << 8)));
 }
 
-// Playback bring-up matching the 极客科技 ST-WM8978 reference example
-// (WM8978_Init + ADDA_Cfg(1,0) + Input_Cfg(0,0,0) + Output_Cfg(1,0)):
-// enable VMID/bias, LOUT1/ROUT1 + mixer outputs, Philips 16-bit I2S
-// (16-bit data on 32fs BCLK also verified working on hardware), external
-// 256fs MCLK (no PLL), DAC/ADC 128x oversampling, INVROUT2 for the BTL
-// speaker pad, then DACL/DACR and the output mixers. Volume defaults to
-// 0 dB here; setVolume() overrides it.
+// Playback bring-up for the external WM8978, power-sequenced as recommended by
+// the datasheet (minimise output pop/click): mute outputs, enable DAC/mixers,
+// enable BUFIO + VMID, wait for VMID to settle, enable BIAS, then enable the
+// output stages and remaining registers. The output volume registers stay
+// muted (and the DAC soft-muted) until startPlayback() un-mutes.
 struct WmRegVal {
   uint8_t reg;
   uint16_t val;
-};
-constexpr WmRegVal WM8978_INIT[] = {
-    {1, 0x01B},   // MICEN + BIASEN + VMIDSEL 5k
-    {2, 0x1B0},   // ROUT1/LOUT1 + BOOSTENR/BOOSTENL
-    {3, 0x06C},   // LOUT2/ROUT2 + LMIX/RMIX enable
-    {4, 0x010},   // I2S Philips, 16-bit data length
-    {6, 0x000},   // MCLK from external pin (256*fs), no PLL, divide 1
-    {10, 0x008},  // DAC 128x oversampling
-    {14, 0x008},  // ADC 128x oversampling
-    {43, 0x010},  // INVROUT2 for the BTL speaker output
-    {44, 0x000},  // Input_Cfg(0,0,0): all analogue inputs off
-    {47, 0x100},  // PGABOOSTL (kept after clearing LineIn/AUX gain)
-    {48, 0x100},  // PGABOOSTR
-    {49, 0x002},  // thermal shutdown enable
-    {50, 0x001},  // LOUT1 mixer: DAC enabled, 0 dB
-    {51, 0x001},  // ROUT1 mixer: DAC enabled, 0 dB
-    {3, 0x06F},   // DACL/DACR enable (R3 bits 0-1)
-    {52, 0x039},  // LOUT1 0 dB
-    {53, 0x139},  // ROUT1 0 dB + HPVU
-    {54, 0x039},  // LOUT2 0 dB
-    {55, 0x139},  // ROUT2 0 dB + SPKVU
 };
 
 }  // namespace
@@ -176,11 +155,37 @@ bool AudioManager::codecInit() {
   if (cfg.codecAddr == 0) return true;  // plain I2S DAC, nothing to configure
 
   if (isWm8978(cfg.output)) {
+    static constexpr WmRegVal kRest[] = {
+        {4, 0x010},   // I2S Philips, 16-bit data length
+        {6, 0x000},   // MCLK from external pin (256*fs), no PLL, divide 1
+        {7, 0x000},   // SR bits (overwritten per rate)
+        {10, 0x008},  // DAC 128x oversampling
+        {14, 0x008},  // ADC 128x oversampling
+        {43, 0x010},  // INVROUT2 for the BTL speaker output
+        {44, 0x000},  // Input_Cfg(0,0,0): all analogue inputs off
+        {47, 0x100},  // PGABOOSTL
+        {48, 0x100},  // PGABOOSTR
+        {49, 0x002},  // thermal shutdown enable
+        {50, 0x001},  // LOUT1 mixer: DAC enabled, 0 dB
+        {51, 0x001},  // ROUT1 mixer: DAC enabled, 0 dB
+    };
     Wire.begin(cfg.codecSda, cfg.codecScl, CODEC_I2C_HZ);
     for (int attempt = 0; attempt < 3; ++attempt) {
       bool ok = wm8978Write(0, 0x000);  // software reset
-      for (size_t i = 0; ok && i < sizeof(WM8978_INIT) / sizeof(WM8978_INIT[0]); ++i) {
-        ok = wm8978Write(WM8978_INIT[i].reg, WM8978_INIT[i].val);
+      delay(10);
+      // 1) mute both output pairs (volume mute + zero-cross update)
+      ok = ok && wm8978Write(52, 0x0C0) && wm8978Write(53, 0x1C0) &&
+           wm8978Write(54, 0x0C0) && wm8978Write(55, 0x1C0);
+      // 2) DAC + mixers; BUFIO + VMID (5k), BIAS still off; let VMID settle
+      ok = ok && wm8978Write(3, 0x06F);
+      ok = ok && wm8978Write(1, 0x017);  // BUFIOEN + VMIDSEL=5k, BIASEN=0
+      if (ok) delay(250);
+      // 3) bias on, then enable output stages
+      ok = ok && wm8978Write(1, 0x01F);  // + BIASEN
+      if (ok) delay(20);
+      ok = ok && wm8978Write(2, 0x1B0);  // LOUT1/ROUT1 + BOOST
+      for (size_t i = 0; ok && i < sizeof(kRest) / sizeof(kRest[0]); ++i) {
+        ok = wm8978Write(kRest[i].reg, kRest[i].val);
       }
       if (ok) {
         codecRate_ = 0;  // slave mode with MCLK = 256*fs: rate-agnostic
@@ -306,6 +311,9 @@ bool AudioManager::begin() {
     rollbackBegin();
     return false;
   }
+  // codecInit() leaves the DAC unmuted; keep the idle line muted like stop() does
+  // so the first play() starts from a silent codec state.
+  codecMute(true);
   begun_ = true;
   return true;
 }
@@ -342,16 +350,10 @@ void AudioManager::codecMute(bool mute) {
   const auto& cfg = BoardConfig::ACTIVE.audio;
   if (cfg.codecAddr == 0) return;
   if (isWm8978(cfg.output)) {
-    // Mute via the output volume registers (bit 6) on both HP and speaker
-    // pairs; unmute restores the level last programmed by setVolume().
-    if (mute) {
-      wm8978Write(52, 0x040);
-      wm8978Write(53, 0x140);
-      wm8978Write(54, 0x040);
-      wm8978Write(55, 0x140);
-    } else {
-      wm8978ApplyVolume(volumePercent_);
-    }
+    // Use the WM8978 DAC soft mute (R10 bit6): it ramps the digital gain to
+    // zero / back up instead of stepping, so clock switches and silence
+    // priming cannot pop. R10 keeps DACOSR128 (bit3) set.
+    wm8978Write(10, mute ? 0x048 : 0x008);
     return;
   }
   if (isEs8311(cfg.output)) {
@@ -448,6 +450,13 @@ bool AudioManager::ensureI2s(uint32_t sampleRate) {
   }
 
   if (tx) {
+    // WM8978: soft-mute and let the ramp settle before touching the clocks, so
+    // a sample-rate switch cannot click; startPlayback() un-mutes after the
+    // silence priming.
+    if (isWm8978(cfg.output) && begun_) {
+      codecMute(true);
+      vTaskDelay(pdMS_TO_TICKS(60));
+    }
     if (chanEnabled_) i2s_channel_disable(tx);
     chanEnabled_ = false;
     i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(sampleRate);
@@ -558,6 +567,18 @@ bool AudioManager::playPcm(const PcmSource& source, uint32_t sampleRate, uint8_t
 }
 
 bool AudioManager::startPlayback(const WavSource& source, const WavInfo& info, bool loop) {
+  // Prime the I2S line with ~100 ms of silence before unmuting the DAC: a freshly
+  // (re)enabled channel can still carry stale DMA data, and the WM8978 output
+  // stage needs a few ms of stable zero input after an MCLK rate change before
+  // un-muting is click-free.
+  if (txChan_ && chanEnabled_ && info.sampleRate > 0) {
+    static const uint8_t kSilence[1024] = {0};
+    const size_t primeBytes = static_cast<size_t>(info.sampleRate) * 4 * 100 / 1000;  // 100 ms stereo 16-bit
+    for (size_t sent = 0; sent < primeBytes; sent += sizeof(kSilence)) {
+      size_t written = 0;
+      i2s_channel_write((i2s_chan_handle_t)txChan_, kSilence, sizeof(kSilence), &written, pdMS_TO_TICKS(100));
+    }
+  }
   // Unmute the DAC (stop() mutes it). Codec writes stay on the caller's core
   // so the shared I2C bus is never touched from the audio task. The speaker
   // amp comes up in the playback task once silence is flowing — enabling it
@@ -632,9 +653,22 @@ void AudioManager::stop() {
     vTaskDelay(pdMS_TO_TICKS(10));
   }
   // Drop the amp and mute the DAC so nothing residual reaches the output
-  // between alarms.
+  // between alarms. Keep the I2S clocks running until the codec is muted:
+  // stopping BCLK/MCLK while the DAC is still unmuted makes WM8978 pop.
   setAmp(false);
-  codecMute(true);
+  // WM8978: the task already faded out into zero samples and the I2S channel
+  // keeps clocking zeros (auto-clear), so the DAC is silent without touching
+  // any register here. Avoid soft-muting on pause/stop: the R10 transition
+  // itself produced the faint click. Soft mute is only used around clock-rate
+  // switches in ensureI2s() and while idle before the first start.
+  if (!isWm8978(BoardConfig::ACTIVE.audio.output)) {
+    codecMute(true);
+    if (txChan_ && chanEnabled_) {
+      vTaskDelay(pdMS_TO_TICKS(5));
+      i2s_channel_disable((i2s_chan_handle_t)txChan_);
+      chanEnabled_ = false;
+    }
+  }
 }
 
 void AudioManager::taskEntry(void* self) { static_cast<AudioManager*>(self)->taskLoop(); }
@@ -705,12 +739,17 @@ void AudioManager::taskLoop() {
       size_t drainBytes = sizeof(outBuf);
       memset(outBuf, 0, sizeof(outBuf));
       if (drainBuffers == 0 && fadeFrames > 0 && (lastL != 0 || lastR != 0)) {
-        // ~20 ms ramp from the last played sample value down to zero.
-        for (int i = 0; i < fadeFrames; ++i) {
-          outBuf[i * 2] = static_cast<int16_t>((static_cast<int32_t>(lastL) * (fadeFrames - i)) / fadeFrames);
-          outBuf[i * 2 + 1] = static_cast<int16_t>((static_cast<int32_t>(lastR) * (fadeFrames - i)) / fadeFrames);
+        // Ramp from the last played sample value down to zero; clamp to the
+        // stereo frame capacity of outBuf (fadeFrames = sampleRate/50 can
+        // exceed it at 44.1 kHz — writing past outBuf sent stale stack bytes
+        // to the DAC and popped on pause/stop).
+        const int maxFrames = static_cast<int>(sizeof(outBuf) / 4);
+        const int ramp = fadeFrames < maxFrames ? fadeFrames : maxFrames;
+        for (int i = 0; i < ramp; ++i) {
+          outBuf[i * 2] = static_cast<int16_t>((static_cast<int32_t>(lastL) * (ramp - i)) / ramp);
+          outBuf[i * 2 + 1] = static_cast<int16_t>((static_cast<int32_t>(lastR) * (ramp - i)) / ramp);
         }
-        drainBytes = static_cast<size_t>(fadeFrames) * 4;
+        drainBytes = static_cast<size_t>(ramp) * 4;
         lastL = 0;
         lastR = 0;
       }
@@ -796,9 +835,10 @@ void AudioManager::taskLoop() {
     }
   }
 
+  // Leave the I2S clocks running (the DMA auto-clears to silence): stop() mutes
+  // the codec first and only then disables the channel, avoiding the pop of a
+  // DAC clock dying while still unmuted.
   setAmp(false);
-  i2s_channel_disable(tx);
-  chanEnabled_ = false;
 
   task_ = nullptr;
   playbackState_.store(PlaybackState::Idle, std::memory_order_release);
