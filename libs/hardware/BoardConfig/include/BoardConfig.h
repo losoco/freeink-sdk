@@ -799,21 +799,23 @@ struct I2cFrontlightConfig {
 constexpr I2cFrontlightConfig NO_I2C_FRONTLIGHT = {I2cFrontlightController::None, PIN_UNASSIGNED, PIN_UNASSIGNED, 0,
                                                    0, PIN_UNASSIGNED};
 
-// Audio output description (AudioOutput::None disables it).
+// Audio output description (AudioOutput::None disables it). Fields carry
+// "disabled" defaults so boards with a second codec path can use `{}` for the
+// unused slot without repeating PIN_UNASSIGNED literals.
 struct AudioConfig {
-  AudioOutput output;
-  int8_t bclk;    // I2S bit clock (unused for PWM buzzer)
-  int8_t lrclk;   // I2S word select (unused for PWM buzzer)
-  int8_t dout;    // I2S data out, or the PWM pin for a buzzer
-  int8_t mclk;    // I2S master clock (PIN_UNASSIGNED if not wired)
-  int8_t enable;  // codec power / rail enable pin (PIN_UNASSIGNED if none)
-  bool enableActiveHigh;
-  int8_t ampEnable;  // separate speaker-amp enable (e.g. AW8737A SPK_EN), held
-                     // high only while playing; PIN_UNASSIGNED if none. Active-high.
-  int8_t codecSda;   // codec control I2C — may be a shared bus (e.g. touch)
-  int8_t codecScl;
-  uint8_t codecAddr;  // 7-bit codec address, 0 = no control codec
-  int8_t buzzer;      // separate LEDC tone pin (PIN_UNASSIGNED if none)
+  AudioOutput output = AudioOutput::None;
+  int8_t bclk = PIN_UNASSIGNED;    // I2S bit clock (unused for PWM buzzer)
+  int8_t lrclk = PIN_UNASSIGNED;   // I2S word select (unused for PWM buzzer)
+  int8_t dout = PIN_UNASSIGNED;    // I2S data out, or the PWM pin for a buzzer
+  int8_t mclk = PIN_UNASSIGNED;    // I2S master clock (PIN_UNASSIGNED if not wired)
+  int8_t enable = PIN_UNASSIGNED;  // codec power / rail enable pin (PIN_UNASSIGNED if none)
+  bool enableActiveHigh = true;
+  int8_t ampEnable = PIN_UNASSIGNED;  // separate speaker-amp enable (e.g. AW8737A SPK_EN), held
+                                      // high only while playing; PIN_UNASSIGNED if none. Active-high.
+  int8_t codecSda = PIN_UNASSIGNED;   // codec control I2C — may be a shared bus (e.g. touch)
+  int8_t codecScl = PIN_UNASSIGNED;
+  uint8_t codecAddr = 0;    // 7-bit codec address, 0 = no control codec
+  int8_t buzzer = PIN_UNASSIGNED;  // separate LEDC tone pin (PIN_UNASSIGNED if none)
   uint16_t ampSettleMs = 0;  // silence after amp enable before PCM; board-calibrated
 };
 
@@ -1073,19 +1075,26 @@ constexpr AudioConfig MURPHY_AUDIO = {AudioOutput::I2sEs8388, 40, 39, 41,   42, 
 constexpr AudioConfig M5_PAPERCOLOR_AUDIO = {
     AudioOutput::I2sEs8311, 40, 41, 38, PIN_UNASSIGNED, 45, true, 46, 3, 2, 0x18, PIN_UNASSIGNED};
 
-// Waveshare 3.97 with an external ST-WM8978 V1 on I2S1 (hardware mod, see
+// Waveshare 3.97 on-board audio: ES8311 at 0x18 on the shared I2C bus, I2S0
+// master (MCLK 13 / BCLK 14 / WS 47 / DOUT 48 / DIN 21), NS4150B amp enable on
+// GPIO39, 10 ms amp settle. This is the primary path (and the only microphone
+// path: board mic -> ES8311 ADC -> GPIO21 DIN).
+constexpr AudioConfig WAVESHARE_EPAPER_397_AUDIO = {
+    AudioOutput::I2sEs8311Mclk16k, 14, 47, 48, 13, PIN_UNASSIGNED, true, 39, 41, 42, 0x18, PIN_UNASSIGNED, 10};
+
+// Optional external ST-WM8978 V1 on I2S1 (hardware mod, see
 // docs/经验/微雪3.97外接音频方案评估经验.md): BCLK=header TX/GPIO44,
 // LRCK=GP1/GPIO1, DOUT=header RX/GPIO43, MCLK=GPIO0 (BOOT pad repurposed),
 // codec I2C 0x1A on 41/42. On the schematic ESP_UART_TX is GPIO44 and
-// ESP_UART_RX is GPIO43 (the header TX/RX labels map to 44/43, not 43/44).
+// ESP_UART_RX is GPIO43 (the header TX/RX labels map to 43/44, not 44/43).
 // Hardware mods required: remove T1 (BSS138 next to the rotary knob) so
 // PWR_OUT/GP1 is no longer clamped, and remove C15 (100nF BOOT debounce cap on
 // GPIO0) which otherwise shorts the 11.2896 MHz MCLK to ground. Power is still
 // reported by the AXP2101, so the lost GPIO1 power-key input path is unused.
-// The on-board ES8311/NS4150B (I2S0, GPIO39 amp enable) is kept muted;
-// AudioManager holds GPIO39 LOW so the board amplifier cannot pick up noise.
-constexpr AudioConfig WAVESHARE_EPAPER_397_AUDIO = {
-    AudioOutput::I2sWm8978, 44, 1, 43, 0, PIN_UNASSIGNED, true, 39, 41, 42, 0x1A, PIN_UNASSIGNED, 10};
+// The external module drives its own 3.5mm headphone jack only (its SPK+/SPK-
+// output stays powered down); the ampEnable field belongs to the on-board path.
+constexpr AudioConfig WAVESHARE_EPAPER_397_EXTERNAL_AUDIO = {
+    AudioOutput::I2sWm8978, 44, 1, 43, 0, PIN_UNASSIGNED, true, PIN_UNASSIGNED, 41, 42, 0x1A, PIN_UNASSIGNED, 0};
 
 // Sticky has no output codec (PDM mic in only) — just the LEDC buzzer on GPIO48,
 // driven by the Buzzer lib. output=None so hasAudio() stays false; the buzzer
@@ -2146,13 +2155,20 @@ static_assert(WAVESHARE_EPAPER_397.sdmmc.busWidth == 4, "Waveshare 3.97 SD must 
 static_assert(WAVESHARE_EPAPER_397.input.confirm == 5 && WAVESHARE_EPAPER_397.input.power == PIN_UNASSIGNED &&
                   WAVESHARE_EPAPER_397.input.back == PIN_UNASSIGNED,
               "Waveshare 3.97 GPIO5 is confirm-only, GPIO0 is I2S1 MCLK (no Back pin); power is reported by the AXP2101");
-static_assert(WAVESHARE_EPAPER_397.audio.output == AudioOutput::I2sWm8978 &&
-                  WAVESHARE_EPAPER_397.audio.mclk == 0 && WAVESHARE_EPAPER_397.audio.bclk == 44 &&
-                  WAVESHARE_EPAPER_397.audio.lrclk == 1 && WAVESHARE_EPAPER_397.audio.dout == 43 &&
+static_assert(WAVESHARE_EPAPER_397.audio.output == AudioOutput::I2sEs8311Mclk16k &&
+                  WAVESHARE_EPAPER_397.audio.mclk == 13 && WAVESHARE_EPAPER_397.audio.bclk == 14 &&
+                  WAVESHARE_EPAPER_397.audio.lrclk == 47 && WAVESHARE_EPAPER_397.audio.dout == 48 &&
                   WAVESHARE_EPAPER_397.audio.ampEnable == 39 && WAVESHARE_EPAPER_397.audio.codecSda == 41 &&
-                  WAVESHARE_EPAPER_397.audio.codecScl == 42 && WAVESHARE_EPAPER_397.audio.codecAddr == 0x1A &&
-                  WAVESHARE_EPAPER_397.audio.ampSettleMs == 10,
-              "Waveshare 3.97 audio profile must match the external WM8978 I2S1 wiring (MCLK=GPIO0)");
+                  WAVESHARE_EPAPER_397.audio.codecScl == 42 && WAVESHARE_EPAPER_397.audio.codecAddr == 0x18 &&
+                  WAVESHARE_EPAPER_397.audio.ampSettleMs == 10 &&
+                  WAVESHARE_EPAPER_397_EXTERNAL_AUDIO.output == AudioOutput::I2sWm8978 &&
+                  WAVESHARE_EPAPER_397_EXTERNAL_AUDIO.mclk == 0 && WAVESHARE_EPAPER_397_EXTERNAL_AUDIO.bclk == 44 &&
+                  WAVESHARE_EPAPER_397_EXTERNAL_AUDIO.lrclk == 1 && WAVESHARE_EPAPER_397_EXTERNAL_AUDIO.dout == 43 &&
+                  WAVESHARE_EPAPER_397_EXTERNAL_AUDIO.codecSda == 41 &&
+                  WAVESHARE_EPAPER_397_EXTERNAL_AUDIO.codecScl == 42 &&
+                  WAVESHARE_EPAPER_397_EXTERNAL_AUDIO.codecAddr == 0x1A &&
+                  WAVESHARE_EPAPER_397_EXTERNAL_AUDIO.ampEnable == PIN_UNASSIGNED,
+              "Waveshare 3.97 audio profiles must match the on-board ES8311 I2S0 and external WM8978 I2S1 wiring");
 
 // --- Xteink X4 Classic (X4C) — ESP32-S3, 800x480 EPD, no touch/frontlight ---
 // Recovered from the stock X4C image. It shares the X4 Pro display stack while
@@ -2657,6 +2673,16 @@ inline bool hasColorTemperatureFrontlight() {
          ACTIVE.i2cFrontlight.controller == I2cFrontlightController::PiccoDualLed;
 }
 inline bool hasAudio() { return ACTIVE.audio.output != AudioOutput::None; }
+
+// Second, optional audio path on boards that carry two codecs (Waveshare 3.97
+// with the external WM8978 I2S1 hardware mod). Returned by reference so
+// AudioManager can treat the primary and secondary descriptors uniformly.
+inline const AudioConfig& activeSecondaryAudio() {
+#if FREEINK_DEVICE_WAVESHARE_EPAPER_397
+  if (ACTIVE.board == Board::WaveshareEpaper397) return WAVESHARE_EPAPER_397_EXTERNAL_AUDIO;
+#endif
+  return NO_AUDIO;
+}
 
 // Safety guard: a power-latch pin must never coincide with a display or SDMMC
 // bus pin. A latch is driven hard HIGH (asserted) or LOW (power-off) and held

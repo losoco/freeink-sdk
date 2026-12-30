@@ -88,28 +88,37 @@ bool isWm8978(BoardConfig::AudioOutput output) {
   return output == BoardConfig::AudioOutput::I2sWm8978;
 }
 
+bool configPresent(const BoardConfig::AudioConfig& cfg) {
+  return cfg.output == BoardConfig::AudioOutput::I2sEs8388 || isEs8311(cfg.output) ||
+         cfg.output == BoardConfig::AudioOutput::I2sDac || isWm8978(cfg.output);
+}
+
+// Slot 0 is BoardConfig::ACTIVE.audio, slot 1 is the board's optional second
+// path (e.g. external WM8978). Returned by reference to the constexpr profile.
+const BoardConfig::AudioConfig& slotCfg(int slot) {
+  return slot == 0 ? BoardConfig::ACTIVE.audio : BoardConfig::activeSecondaryAudio();
+}
+
 // WM8978 uses 9-bit registers on 2-wire: the first control byte is
 // (register << 1) | data[8], followed by data[7:0]. ES8311/ES8388 are 8-bit.
-bool wm8978Write(uint8_t reg, uint16_t value) {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
+bool wm8978Write(int slot, uint8_t reg, uint16_t value) {
+  const auto& cfg = slotCfg(slot);
   Wire.beginTransmission(cfg.codecAddr);
   Wire.write(static_cast<uint8_t>((reg << 1) | ((value >> 8) & 0x01)));
   Wire.write(static_cast<uint8_t>(value & 0xFF));
   return Wire.endTransmission() == 0;
 }
 
-// Output volume for an external WM8978. R52/R53 drive LOUT1/ROUT1 (headphone),
-// R54/R55 drive LOUT2/ROUT2 (BTL speaker); 0..63 is 1 dB/step below 0x39 (0 dB),
-// bit 6 (0x40) mutes, bit 7 (0x80) makes gain/mute updates wait for a zero
-// crossing (avoids clicks), and R53/R55 bit 8 latches the pair. 0 % mutes,
-// otherwise map 1..100 % across 1..63.
-void wm8978ApplyVolume(uint8_t percent) {
+// Output volume for an external WM8978 driven as a headphone-only output:
+// R52/R53 drive LOUT1/ROUT1 (3.5mm jack). R54/R55 (LOUT2/ROUT2 BTL speaker) stay
+// muted from init; 0..63 is 1 dB/step below 0x39 (0 dB), bit 6 (0x40) mutes,
+// bit 7 (0x80) makes gain/mute updates wait for a zero crossing (avoids clicks),
+// and R53 bit 8 latches the pair. 0 % mutes, otherwise map 1..100 % across 1..63.
+void wm8978ApplyVolume(int slot, uint8_t percent) {
   const uint8_t level =
       static_cast<uint8_t>((percent == 0 ? 0x40 : (1 + (percent * 62) / 100)) | 0x80);
-  wm8978Write(52, level);
-  wm8978Write(53, static_cast<uint16_t>(level | (1u << 8)));
-  wm8978Write(54, level);
-  wm8978Write(55, static_cast<uint16_t>(level | (1u << 8)));
+  wm8978Write(slot, 52, level);
+  wm8978Write(slot, 53, static_cast<uint16_t>(level | (1u << 8)));
 }
 
 // Playback bring-up for the external WM8978, power-sequenced as recommended by
@@ -125,14 +134,25 @@ struct WmRegVal {
 }  // namespace
 
 bool AudioManager::present() const {
-  return BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::I2sEs8388 ||
-         isEs8311(BoardConfig::ACTIVE.audio.output) ||
-         BoardConfig::ACTIVE.audio.output == BoardConfig::AudioOutput::I2sDac ||
-         isWm8978(BoardConfig::ACTIVE.audio.output);
+  return configPresent(BoardConfig::ACTIVE.audio) || configPresent(BoardConfig::activeSecondaryAudio());
 }
 
-bool AudioManager::codecWrite(uint8_t reg, uint8_t value) {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
+bool AudioManager::hasSecondary() const {
+  return configPresent(BoardConfig::activeSecondaryAudio());
+}
+
+bool AudioManager::routeIncludes(const int slot) const {
+  if (slot == 0) return route_ != OutputRoute::Secondary;
+  if (slot == 1) return route_ != OutputRoute::Primary && configPresent(slotCfg(1));
+  return false;
+}
+
+bool AudioManager::slotReady(const int slot) const {
+  return slot >= 0 && slot < 2 && slots_[slot].initialized && routeIncludes(slot);
+}
+
+bool AudioManager::codecWrite(int slot, uint8_t reg, uint8_t value) {
+  const auto& cfg = slotCfg(slot);
   Wire.beginTransmission(cfg.codecAddr);
   Wire.write(reg);
   Wire.write(value);
@@ -141,8 +161,8 @@ bool AudioManager::codecWrite(uint8_t reg, uint8_t value) {
 
 // Read back one register. Only used to diagnose the capture path; returns 0xFF
 // when the codec does not ACK.
-uint8_t AudioManager::codecRead(uint8_t reg) {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
+uint8_t AudioManager::codecRead(int slot, uint8_t reg) {
+  const auto& cfg = slotCfg(slot);
   Wire.beginTransmission(cfg.codecAddr);
   Wire.write(reg);
   if (Wire.endTransmission(false) != 0) return 0xFF;
@@ -150,8 +170,9 @@ uint8_t AudioManager::codecRead(uint8_t reg) {
   return (uint8_t)Wire.read();
 }
 
-bool AudioManager::codecInit() {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
+bool AudioManager::codecInit(int slot) {
+  const auto& cfg = slotCfg(slot);
+  if (cfg.output == BoardConfig::AudioOutput::None) return false;
   if (cfg.codecAddr == 0) return true;  // plain I2S DAC, nothing to configure
 
   if (isWm8978(cfg.output)) {
@@ -161,7 +182,7 @@ bool AudioManager::codecInit() {
         {7, 0x000},   // SR bits (overwritten per rate)
         {10, 0x008},  // DAC 128x oversampling
         {14, 0x008},  // ADC 128x oversampling
-        {43, 0x010},  // INVROUT2 for the BTL speaker output
+        {43, 0x010},  // INVROUT2 for the BTL speaker output (unused, left as init)
         {44, 0x000},  // Input_Cfg(0,0,0): all analogue inputs off
         {47, 0x100},  // PGABOOSTL
         {48, 0x100},  // PGABOOSTR
@@ -171,24 +192,26 @@ bool AudioManager::codecInit() {
     };
     Wire.begin(cfg.codecSda, cfg.codecScl, CODEC_I2C_HZ);
     for (int attempt = 0; attempt < 3; ++attempt) {
-      bool ok = wm8978Write(0, 0x000);  // software reset
+      bool ok = wm8978Write(slot, 0, 0x000);  // software reset
       delay(10);
       // 1) mute both output pairs (volume mute + zero-cross update)
-      ok = ok && wm8978Write(52, 0x0C0) && wm8978Write(53, 0x1C0) &&
-           wm8978Write(54, 0x0C0) && wm8978Write(55, 0x1C0);
-      // 2) DAC + mixers; BUFIO + VMID (5k), BIAS still off; let VMID settle
-      ok = ok && wm8978Write(3, 0x06F);
-      ok = ok && wm8978Write(1, 0x017);  // BUFIOEN + VMIDSEL=5k, BIASEN=0
+      ok = ok && wm8978Write(slot, 52, 0x0C0) && wm8978Write(slot, 53, 0x1C0) &&
+           wm8978Write(slot, 54, 0x0C0) && wm8978Write(slot, 55, 0x1C0);
+      // 2) DAC + mixers; BUFIO + VMID (5k), BIAS still off; let VMID settle.
+      // R3 = 0x00F keeps LMIX/RMIX + DACL/DACR on for the LOUT1/ROUT1 headphone
+      // path while leaving LOUT2EN/ROUT2EN (BTL speaker) powered down.
+      ok = ok && wm8978Write(slot, 3, 0x00F);
+      ok = ok && wm8978Write(slot, 1, 0x017);  // BUFIOEN + VMIDSEL=5k, BIASEN=0
       if (ok) delay(250);
       // 3) bias on, then enable output stages
-      ok = ok && wm8978Write(1, 0x01F);  // + BIASEN
+      ok = ok && wm8978Write(slot, 1, 0x01F);  // + BIASEN
       if (ok) delay(20);
-      ok = ok && wm8978Write(2, 0x1B0);  // LOUT1/ROUT1 + BOOST
+      ok = ok && wm8978Write(slot, 2, 0x1B0);  // LOUT1/ROUT1 + BOOST
       for (size_t i = 0; ok && i < sizeof(kRest) / sizeof(kRest[0]); ++i) {
-        ok = wm8978Write(kRest[i].reg, kRest[i].val);
+        ok = wm8978Write(slot, kRest[i].reg, kRest[i].val);
       }
       if (ok) {
-        codecRate_ = 0;  // slave mode with MCLK = 256*fs: rate-agnostic
+        slots_[slot].codecRate = 0;  // slave mode with MCLK = 256*fs: rate-agnostic
         return true;
       }
       delay(100);
@@ -216,13 +239,13 @@ bool AudioManager::codecInit() {
   for (int attempt = 0; attempt < 3; ++attempt) {
     bool ok = true;
     for (size_t i = 0; i < seqLen; ++i) {
-      if (!codecWrite(seq[i].reg, seq[i].val)) {
+      if (!codecWrite(slot, seq[i].reg, seq[i].val)) {
         ok = false;
         break;
       }
     }
     if (ok) {
-      codecRate_ = cfg.output == BoardConfig::AudioOutput::I2sEs8311Mclk16k ? 16000 : 0;
+      slots_[slot].codecRate = cfg.output == BoardConfig::AudioOutput::I2sEs8311Mclk16k ? 16000 : 0;
       return true;
     }
     delay(100);
@@ -240,10 +263,10 @@ bool AudioManager::codecInit() {
 //
 // The 16 kHz values are byte-identical to ES8311_MCLK_16K_INIT, so existing
 // sound feedback keeps its original clocking; this only adds the other rates.
-bool AudioManager::codecConfigureRate(uint32_t sampleRate) {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
+bool AudioManager::codecConfigureRate(int slot, uint32_t sampleRate) {
+  const auto& cfg = slotCfg(slot);
   if (isWm8978(cfg.output)) {
-    if (codecRate_ == sampleRate) return true;
+    if (slots_[slot].codecRate == sampleRate) return true;
     // R7 SR[2:0] (bits 3:1) selects the digital filter coefficient set:
     // 000=48k, 001=32k, 010=24k, 011=16k, 100=12k, 101=8k. 44.1k/22.05k/11.025k
     // use the nearest supported set as required by the datasheet.
@@ -254,15 +277,15 @@ bool AudioManager::codecConfigureRate(uint32_t sampleRate) {
     else if (sampleRate >= 16000) sr = 3;
     else if (sampleRate >= 11025) sr = 4;
     else sr = 5;
-    if (!wm8978Write(7, static_cast<uint16_t>(sr << 1))) {
-      codecRate_ = 0;
+    if (!wm8978Write(slot, 7, static_cast<uint16_t>(sr << 1))) {
+      slots_[slot].codecRate = 0;
       return false;
     }
-    codecRate_ = sampleRate;
+    slots_[slot].codecRate = sampleRate;
     return true;
   }
   if (cfg.output != BoardConfig::AudioOutput::I2sEs8311Mclk16k) return true;
-  if (codecRate_ == sampleRate) return true;
+  if (slots_[slot].codecRate == sampleRate) return true;
 
   // DAC OSR: 0x20 for 8/11.025/12/16 kHz, 0x10 for 22.05/24/32/44.1/48 kHz.
   const uint8_t dacOsr = sampleRate > 16000 ? 0x10 : 0x20;
@@ -276,126 +299,154 @@ bool AudioManager::codecConfigureRate(uint32_t sampleRate) {
       {0x08, 0xFF},  // LRCK divider low -> 256
   };
   for (const auto& rv : clocks) {
-    if (!codecWrite(rv.reg, rv.val)) {
-      codecRate_ = 0;
+    if (!codecWrite(slot, rv.reg, rv.val)) {
+      slots_[slot].codecRate = 0;
       return false;
     }
   }
-  codecRate_ = sampleRate;
+  slots_[slot].codecRate = sampleRate;
   return true;
 }
 
 bool AudioManager::begin() {
   if (begun_) return true;
-  const auto& cfg = BoardConfig::ACTIVE.audio;
   if (!present()) return false;
 
-  if (cfg.ampEnable != BoardConfig::PIN_UNASSIGNED) {
-    pinMode(cfg.ampEnable, OUTPUT);
-    digitalWrite(cfg.ampEnable, LOW);  // amp comes up only during playback
+  slots_[0] = {};
+  slots_[1] = {};
+  slots_[0].routed = routeIncludes(0);
+  slots_[1].routed = routeIncludes(1);
+
+  const auto& primary = slotCfg(0);
+  if (primary.ampEnable != BoardConfig::PIN_UNASSIGNED) {
+    pinMode(primary.ampEnable, OUTPUT);
+    digitalWrite(primary.ampEnable, LOW);  // amp comes up only during playback
   }
-  if (cfg.enable != BoardConfig::PIN_UNASSIGNED) {
-    pinMode(cfg.enable, OUTPUT);
-    digitalWrite(cfg.enable, cfg.enableActiveHigh ? HIGH : LOW);
+  if (primary.enable != BoardConfig::PIN_UNASSIGNED) {
+    pinMode(primary.enable, OUTPUT);
+    digitalWrite(primary.enable, primary.enableActiveHigh ? HIGH : LOW);
     delay(10);  // codec rail ramp before the first I2C access
   }
 
-  if ((cfg.output == BoardConfig::AudioOutput::I2sEs8311Mclk16k || isWm8978(cfg.output)) && !ensureI2s(16000)) {
-    log_e("audio mclk setup failed");
+  bool any = false;
+  for (int slot = 0; slot < 2; ++slot) {
+    if (!slots_[slot].routed) continue;
+    const auto& cfg = slotCfg(slot);
+    if (!configPresent(cfg)) continue;
+    // ES8311 with external MCLK and WM8978 need a live clock for their
+    // bring-up; establish a 16 kHz channel before touching codec registers.
+    if ((cfg.output == BoardConfig::AudioOutput::I2sEs8311Mclk16k || isWm8978(cfg.output)) &&
+        !ensureI2s(slot, 16000)) {
+      log_e("audio mclk setup failed (slot %d)", slot);
+      continue;
+    }
+    if (!codecInit(slot)) {
+      log_e("audio codec init failed (slot %d)", slot);
+      teardownI2s(slot);
+      continue;
+    }
+    // codecInit() leaves the DAC unmuted; keep the idle line muted like stop() does
+    // so the first play() starts from a silent codec state.
+    codecMute(slot, true);
+    slots_[slot].initialized = true;
+    any = true;
+  }
+  if (!any) {
     rollbackBegin();
     return false;
   }
-
-  if (!codecInit()) {
-    log_e("audio codec init failed");
-    rollbackBegin();
-    return false;
-  }
-  // codecInit() leaves the DAC unmuted; keep the idle line muted like stop() does
-  // so the first play() starts from a silent codec state.
-  codecMute(true);
   begun_ = true;
   return true;
 }
 
 void AudioManager::setVolume(uint8_t percent) {
   if (percent > 100) percent = 100;
-  const auto& cfg = BoardConfig::ACTIVE.audio;
-  if (cfg.codecAddr == 0) return;
   volumePercent_ = percent;
-  if (isWm8978(cfg.output)) {
-    wm8978ApplyVolume(percent);
-    return;
+  for (int slot = 0; slot < 2; ++slot) {
+    if (!routeIncludes(slot)) continue;
+    const auto& cfg = slotCfg(slot);
+    if (cfg.codecAddr == 0) continue;
+    if (isWm8978(cfg.output)) {
+      wm8978ApplyVolume(slot, percent);
+      continue;
+    }
+    if (isEs8311(cfg.output)) {
+      // Perceived level, not a raw register position: 0 mutes, 1..100 % spans
+      // -35..0 dB so the lower half stays usable on the small speaker. The vendor
+      // curve and the +3.6 dB hardware compensation are folded into the scale;
+      // 100 % lands on 0xC6, the demo's effective full-scale register.
+      codecWrite(slot, 0x32,
+                 percent == 0 ? 0x00
+                              : static_cast<uint8_t>(ES8311_VOL_ZERO_PERCENT_REG + (percent * 7) / 10));
+      continue;
+    }
+    const uint8_t reg = (uint8_t)((uint16_t)percent * ES8388_VOL_MAX_REG / 100);
+    // OUT1 (0x2e/0x2f) and OUT2 (0x30/0x31) pairs, like the OEM volume path.
+    codecWrite(slot, 0x2e, reg);
+    codecWrite(slot, 0x2f, reg);
+    codecWrite(slot, 0x30, reg);
+    codecWrite(slot, 0x31, reg);
   }
-  if (isEs8311(cfg.output)) {
-    // Perceived level, not a raw register position: 0 mutes, 1..100 % spans
-    // -35..0 dB so the lower half stays usable on the small speaker. The vendor
-    // curve and the +3.6 dB hardware compensation are folded into the scale;
-    // 100 % lands on 0xC6, the demo's effective full-scale register.
-    codecWrite(0x32, percent == 0
-                         ? 0x00
-                         : static_cast<uint8_t>(ES8311_VOL_ZERO_PERCENT_REG + (percent * 7) / 10));
-    return;
-  }
-  const uint8_t reg = (uint8_t)((uint16_t)percent * ES8388_VOL_MAX_REG / 100);
-  // OUT1 (0x2e/0x2f) and OUT2 (0x30/0x31) pairs, like the OEM volume path.
-  codecWrite(0x2e, reg);
-  codecWrite(0x2f, reg);
-  codecWrite(0x30, reg);
-  codecWrite(0x31, reg);
 }
 
 // DAC mute between alarms so nothing residual reaches the output.
-void AudioManager::codecMute(bool mute) {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
+void AudioManager::codecMute(int slot, bool mute) {
+  const auto& cfg = slotCfg(slot);
   if (cfg.codecAddr == 0) return;
   if (isWm8978(cfg.output)) {
     // Use the WM8978 DAC soft mute (R10 bit6): it ramps the digital gain to
     // zero / back up instead of stepping, so clock switches and silence
     // priming cannot pop. R10 keeps DACOSR128 (bit3) set.
-    wm8978Write(10, mute ? 0x048 : 0x008);
+    wm8978Write(slot, 10, mute ? 0x048 : 0x008);
     return;
   }
   if (isEs8311(cfg.output)) {
-    codecWrite(0x31, mute ? 0x60 : 0x00);  // DAC_MUTE bits
+    codecWrite(slot, 0x31, mute ? 0x60 : 0x00);  // DAC_MUTE bits
   } else {
-    codecWrite(0x19, mute ? 0x04 : 0x00);  // ES8388 DACCONTROL3 soft mute
+    codecWrite(slot, 0x19, mute ? 0x04 : 0x00);  // ES8388 DACCONTROL3 soft mute
   }
 }
 
 void AudioManager::setAmp(bool on) {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
+  const auto& cfg = slotCfg(0);
   if (cfg.ampEnable == BoardConfig::PIN_UNASSIGNED) return;
-  // The external WM8978 drives its own speaker/headphone outputs; keep the
-  // on-board NS4150B (ampEnable) LOW so it stays silent and noise-free.
-  digitalWrite(cfg.ampEnable, (!isWm8978(cfg.output) && on) ? HIGH : LOW);
+  // ampEnable belongs to the primary board output (ES8311 + NS4150B). Keep it
+  // LOW whenever the primary path is not routed (e.g. WM8978-only) or silent.
+  const bool primaryActive = slots_[0].initialized && slots_[0].routed;
+  digitalWrite(cfg.ampEnable, (on && primaryActive) ? HIGH : LOW);
 }
 
 void AudioManager::rollbackBegin() {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
   setAmp(false);
-  teardownI2s();
-  if (cfg.enable != BoardConfig::PIN_UNASSIGNED) {
-    digitalWrite(cfg.enable, cfg.enableActiveHigh ? LOW : HIGH);
+  for (int slot = 0; slot < 2; ++slot) {
+    teardownI2s(slot);
+    const auto& cfg = slotCfg(slot);
+    if (slot == 0 && cfg.enable != BoardConfig::PIN_UNASSIGNED) {
+      digitalWrite(cfg.enable, cfg.enableActiveHigh ? LOW : HIGH);
+    }
   }
 }
 
 void AudioManager::powerDown() {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
   if (!begun_) return;
   stop();
-  teardownI2s();
-  if (isEs8311(cfg.output)) {
-    // Like M5Unified's disable path: drop the amp and the codec rail.
-    setAmp(false);
-    if (cfg.enable != BoardConfig::PIN_UNASSIGNED) {
-      digitalWrite(cfg.enable, cfg.enableActiveHigh ? LOW : HIGH);
+  setAmp(false);
+  for (int slot = 0; slot < 2; ++slot) {
+    if (!slots_[slot].initialized) continue;
+    const auto& cfg = slotCfg(slot);
+    teardownI2s(slot);
+    if (isEs8311(cfg.output)) {
+      // Like M5Unified's disable path: drop the amp and the codec rail.
+      setAmp(false);
+      if (cfg.enable != BoardConfig::PIN_UNASSIGNED) {
+        digitalWrite(cfg.enable, cfg.enableActiveHigh ? LOW : HIGH);
+      }
+    } else if (isWm8978(cfg.output)) {
+      wm8978Write(slot, 0, 0x000);  // software reset powers the external codec down
+    } else if (cfg.codecAddr != 0) {
+      codecWrite(slot, 0x02, 0xff);  // ES8388 CHIPPOWER: everything off
     }
-  } else if (isWm8978(cfg.output)) {
-    setAmp(false);
-    wm8978Write(0, 0x000);  // software reset powers the external codec down
-  } else if (cfg.codecAddr != 0) {
-    codecWrite(0x02, 0xff);  // ES8388 CHIPPOWER: everything off
+    slots_[slot].initialized = false;
   }
   begun_ = false;
 }
@@ -436,15 +487,16 @@ bool AudioManager::parseWavHeader(const WavSource& source, WavInfo& info) {
          info.sampleRate <= 48000;
 }
 
-bool AudioManager::ensureI2s(uint32_t sampleRate) {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
-  i2s_chan_handle_t tx = (i2s_chan_handle_t)txChan_;
+bool AudioManager::ensureI2s(int slot, uint32_t sampleRate) {
+  const auto& cfg = slotCfg(slot);
+  auto& state = slots_[slot];
+  i2s_chan_handle_t tx = (i2s_chan_handle_t)state.txChan;
 
-  if (tx && currentRate_ == sampleRate) {
+  if (tx && state.currentRate == sampleRate) {
     // Channel exists but was disabled when the last playback drained.
-    if (!chanEnabled_) {
+    if (!state.chanEnabled) {
       if (i2s_channel_enable(tx) != ESP_OK) return false;
-      chanEnabled_ = true;
+      state.chanEnabled = true;
     }
     return true;
   }
@@ -454,24 +506,24 @@ bool AudioManager::ensureI2s(uint32_t sampleRate) {
     // a sample-rate switch cannot click; startPlayback() un-mutes after the
     // silence priming.
     if (isWm8978(cfg.output) && begun_) {
-      codecMute(true);
+      codecMute(slot, true);
       vTaskDelay(pdMS_TO_TICKS(60));
     }
-    if (chanEnabled_) i2s_channel_disable(tx);
-    chanEnabled_ = false;
+    if (state.chanEnabled) i2s_channel_disable(tx);
+    state.chanEnabled = false;
     i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(sampleRate);
     clk.mclk_multiple = I2S_MCLK_MULTIPLE_256;  // codec runs 256x MCLK/LRCK
     if (i2s_channel_reconfig_std_clock(tx, &clk) != ESP_OK) return false;
     if (i2s_channel_enable(tx) != ESP_OK) return false;
-    chanEnabled_ = true;
-    currentRate_ = sampleRate;
+    state.chanEnabled = true;
+    state.currentRate = sampleRate;
     return true;
   }
 
-  // External WM8978 uses I2S1 so the on-board ES8311 (I2S0) and its pins stay
-  // untouched; everything else keeps I2S0.
-  const i2s_port_t port =
-      isWm8978(cfg.output) ? I2S_NUM_1 : I2S_NUM_0;
+  // Primary uses I2S0, the second codec path uses I2S1 so both can stream at
+  // once (e.g. on-board ES8311 speaker + external WM8978 headphones). Legacy
+  // single-codec boards whose only codec is a WM8978 keep their I2S1 port.
+  const i2s_port_t port = (slot == 1 || isWm8978(cfg.output)) ? I2S_NUM_1 : I2S_NUM_0;
   i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(port, I2S_ROLE_MASTER);
   // Without auto_clear the DMA replays its last buffers on underrun — heard
   // as a looping stutter after playback stops.
@@ -497,20 +549,21 @@ bool AudioManager::ensureI2s(uint32_t sampleRate) {
     i2s_del_channel(tx);
     return false;
   }
-  txChan_ = tx;
-  chanEnabled_ = true;
-  currentRate_ = sampleRate;
+  state.txChan = tx;
+  state.chanEnabled = true;
+  state.currentRate = sampleRate;
   return true;
 }
 
-void AudioManager::teardownI2s() {
-  if (!txChan_) return;
-  i2s_chan_handle_t tx = (i2s_chan_handle_t)txChan_;
-  if (chanEnabled_) i2s_channel_disable(tx);
+void AudioManager::teardownI2s(int slot) {
+  auto& state = slots_[slot];
+  if (!state.txChan) return;
+  i2s_chan_handle_t tx = (i2s_chan_handle_t)state.txChan;
+  if (state.chanEnabled) i2s_channel_disable(tx);
   i2s_del_channel(tx);
-  txChan_ = nullptr;
-  chanEnabled_ = false;
-  currentRate_ = 0;
+  state.txChan = nullptr;
+  state.chanEnabled = false;
+  state.currentRate = 0;
 }
 
 bool AudioManager::play(const WavSource& source, bool loop) {
@@ -522,13 +575,16 @@ bool AudioManager::play(const WavSource& source, bool loop) {
     log_e("unsupported WAV (need 16-bit PCM, 1-2ch, 8-48 kHz)");
     return false;
   }
-  if (!ensureI2s(info.sampleRate)) {
-    log_e("i2s setup failed");
-    return false;
-  }
-  if (!codecConfigureRate(info.sampleRate)) {
-    log_e("codec clock setup failed for %u Hz", (unsigned)info.sampleRate);
-    return false;
+  for (int slot = 0; slot < 2; ++slot) {
+    if (!slotReady(slot)) continue;
+    if (!ensureI2s(slot, info.sampleRate)) {
+      log_e("i2s setup failed (slot %d)", slot);
+      return false;
+    }
+    if (!codecConfigureRate(slot, info.sampleRate)) {
+      log_e("codec clock setup failed for %u Hz (slot %d)", (unsigned)info.sampleRate, slot);
+      return false;
+    }
   }
   if (!source.seek(info.dataStart)) return false;
 
@@ -546,13 +602,16 @@ bool AudioManager::playPcm(const PcmSource& source, uint32_t sampleRate, uint8_t
     log_e("PCM source seek failed");
     return false;
   }
-  if (!ensureI2s(sampleRate)) {
-    log_e("i2s setup failed");
-    return false;
-  }
-  if (!codecConfigureRate(sampleRate)) {
-    log_e("codec clock setup failed for %u Hz", (unsigned)sampleRate);
-    return false;
+  for (int slot = 0; slot < 2; ++slot) {
+    if (!slotReady(slot)) continue;
+    if (!ensureI2s(slot, sampleRate)) {
+      log_e("i2s setup failed (slot %d)", slot);
+      return false;
+    }
+    if (!codecConfigureRate(slot, sampleRate)) {
+      log_e("codec clock setup failed for %u Hz (slot %d)", (unsigned)sampleRate, slot);
+      return false;
+    }
   }
 
   WavInfo info;
@@ -567,23 +626,30 @@ bool AudioManager::playPcm(const PcmSource& source, uint32_t sampleRate, uint8_t
 }
 
 bool AudioManager::startPlayback(const WavSource& source, const WavInfo& info, bool loop) {
-  // Prime the I2S line with ~100 ms of silence before unmuting the DAC: a freshly
-  // (re)enabled channel can still carry stale DMA data, and the WM8978 output
-  // stage needs a few ms of stable zero input after an MCLK rate change before
-  // un-muting is click-free.
-  if (txChan_ && chanEnabled_ && info.sampleRate > 0) {
+  // Prime each I2S line with ~100 ms of silence before unmuting its DAC: a
+  // freshly (re)enabled channel can still carry stale DMA data, and the WM8978
+  // output stage needs a few ms of stable zero input after an MCLK rate change
+  // before un-muting is click-free.
+  if (info.sampleRate > 0) {
     static const uint8_t kSilence[1024] = {0};
     const size_t primeBytes = static_cast<size_t>(info.sampleRate) * 4 * 100 / 1000;  // 100 ms stereo 16-bit
-    for (size_t sent = 0; sent < primeBytes; sent += sizeof(kSilence)) {
-      size_t written = 0;
-      i2s_channel_write((i2s_chan_handle_t)txChan_, kSilence, sizeof(kSilence), &written, pdMS_TO_TICKS(100));
+    for (int slot = 0; slot < 2; ++slot) {
+      auto& state = slots_[slot];
+      if (!state.txChan || !state.chanEnabled) continue;
+      for (size_t sent = 0; sent < primeBytes; sent += sizeof(kSilence)) {
+        size_t written = 0;
+        i2s_channel_write((i2s_chan_handle_t)state.txChan, kSilence, sizeof(kSilence), &written,
+                          pdMS_TO_TICKS(100));
+      }
     }
   }
-  // Unmute the DAC (stop() mutes it). Codec writes stay on the caller's core
-  // so the shared I2C bus is never touched from the audio task. The speaker
-  // amp comes up in the playback task once silence is flowing — enabling it
-  // against an idle I2S line is an audible pop.
-  codecMute(false);
+  // Unmute the active DACs (stop() mutes them). Codec writes stay on the
+  // caller's core so the shared I2C bus is never touched from the audio task.
+  // The speaker amp comes up in the playback task once silence is flowing —
+  // enabling it against an idle I2S line is an audible pop.
+  for (int slot = 0; slot < 2; ++slot) {
+    if (slotReady(slot)) codecMute(slot, false);
+  }
 
   source_ = source;
   wav_ = info;
@@ -660,13 +726,17 @@ void AudioManager::stop() {
   // keeps clocking zeros (auto-clear), so the DAC is silent without touching
   // any register here. Avoid soft-muting on pause/stop: the R10 transition
   // itself produced the faint click. Soft mute is only used around clock-rate
-  // switches in ensureI2s() and while idle before the first start.
-  if (!isWm8978(BoardConfig::ACTIVE.audio.output)) {
-    codecMute(true);
-    if (txChan_ && chanEnabled_) {
+  // switches in ensureI2s() and while idle before the first start. Other
+  // codecs (ES8311) keep the pre-existing mute-then-stop-clock sequence.
+  for (int slot = 0; slot < 2; ++slot) {
+    if (!slots_[slot].initialized) continue;
+    const auto& cfg = slotCfg(slot);
+    if (isWm8978(cfg.output)) continue;
+    codecMute(slot, true);
+    if (slots_[slot].txChan && slots_[slot].chanEnabled) {
       vTaskDelay(pdMS_TO_TICKS(5));
-      i2s_channel_disable((i2s_chan_handle_t)txChan_);
-      chanEnabled_ = false;
+      i2s_channel_disable((i2s_chan_handle_t)slots_[slot].txChan);
+      slots_[slot].chanEnabled = false;
     }
   }
 }
@@ -674,7 +744,23 @@ void AudioManager::stop() {
 void AudioManager::taskEntry(void* self) { static_cast<AudioManager*>(self)->taskLoop(); }
 
 void AudioManager::taskLoop() {
-  i2s_chan_handle_t tx = (i2s_chan_handle_t)txChan_;
+  i2s_chan_handle_t txP = (i2s_chan_handle_t)slots_[0].txChan;
+  i2s_chan_handle_t txS = (i2s_chan_handle_t)slots_[1].txChan;
+  // Duplicate every buffer to both active outputs (primary ES8311 and, when
+  // routed, the second codec). One shared task/stack, no extra mixing.
+  auto writeAll = [txP, txS](const void* data, const size_t len, const TickType_t ticks) -> esp_err_t {
+    if (txP) {
+      size_t written = 0;
+      const esp_err_t err = i2s_channel_write(txP, data, len, &written, ticks);
+      if (err != ESP_OK) return err;
+    }
+    if (txS) {
+      size_t written = 0;
+      const esp_err_t err = i2s_channel_write(txS, data, len, &written, ticks);
+      if (err != ESP_OK) return err;
+    }
+    return ESP_OK;
+  };
   alignas(int16_t) uint8_t inBuf[READ_CHUNK];
   // Mono is duplicated into both slots, so the out buffer is 2x.
   int16_t outBuf[READ_CHUNK];
@@ -683,8 +769,7 @@ void AudioManager::taskLoop() {
   // when enabled against an idle or just-started I2S line.
   memset(outBuf, 0, sizeof(outBuf));
   for (int i = 0; i < 2; ++i) {
-    size_t written = 0;
-    if (i2s_channel_write(tx, outBuf, sizeof(outBuf), &written, pdMS_TO_TICKS(200)) != ESP_OK) break;
+    if (writeAll(outBuf, sizeof(outBuf), pdMS_TO_TICKS(200)) != ESP_OK) break;
   }
   setAmp(true);
   if (BoardConfig::ACTIVE.audio.ampSettleMs > 0) {
@@ -753,8 +838,7 @@ void AudioManager::taskLoop() {
         lastL = 0;
         lastR = 0;
       }
-      size_t written = 0;
-      if (i2s_channel_write(tx, outBuf, drainBytes, &written, pdMS_TO_TICKS(200)) != ESP_OK) {
+      if (writeAll(outBuf, drainBytes, pdMS_TO_TICKS(200)) != ESP_OK) {
         playbackState_.store(PlaybackState::Stopping, std::memory_order_release);
         break;
       }
@@ -823,8 +907,7 @@ void AudioManager::taskLoop() {
       fadePos += frames;
     }
 
-    size_t written = 0;
-    if (i2s_channel_write(tx, outBuf, outBytes, &written, pdMS_TO_TICKS(1000)) != ESP_OK) {
+    if (writeAll(outBuf, outBytes, pdMS_TO_TICKS(1000)) != ESP_OK) {
       playbackState_.store(PlaybackState::Stopping, std::memory_order_release);
       break;
     }
@@ -846,14 +929,16 @@ void AudioManager::taskLoop() {
 }
 
 bool AudioManager::hasMic() const {
-  // The I2S codec ADC is the on-board ES8311; an external WM8978 output build
-  // leaves I2S0/ES8311 unused, so capture is unavailable there.
-  return BoardConfig::ACTIVE.mic.input == BoardConfig::MicInput::I2sCodec &&
-         isEs8311(BoardConfig::ACTIVE.audio.output);
+  // The I2S codec ADC is the on-board ES8311 (primary slot). The WM8978-only
+  // route powers/leaves the on-board codec idle, so capture is unavailable
+  // there; the ES8311-only and Both routes expose it.
+  const auto& cfg = slotCfg(0);
+  return BoardConfig::ACTIVE.mic.input == BoardConfig::MicInput::I2sCodec && isEs8311(cfg.output) &&
+         routeIncludes(0);
 }
 
 bool AudioManager::codecStartAdc() {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
+  const auto& cfg = slotCfg(0);
   if (cfg.codecAddr == 0) return false;
   // Register-for-register port of the vendor's proven recording path: the
   // ESP-IDF 02_Mic_test example drives the codec through esp_codec_dev, whose
@@ -900,36 +985,50 @@ bool AudioManager::codecStartAdc() {
   // DAC oversampling ratio follows the rate, like the vendor's set_fs: 0x20 up
   // to 16 kHz, 0x10 above. codecConfigureRate() already set it for a rate
   // switch, but it short-circuits when the rate did not change.
-  const uint8_t dacOsr = codecRate_ > 16000 ? 0x10 : 0x20;
-  ok = codecWrite(0x04, dacOsr) && ok;
-  for (const auto& rv : open) ok = codecWrite(rv.reg, rv.val) && ok;
-  for (const auto& rv : start) ok = codecWrite(rv.reg, rv.val) && ok;
+  const uint8_t dacOsr = slots_[0].codecRate > 16000 ? 0x10 : 0x20;
+  ok = codecWrite(0, 0x04, dacOsr) && ok;
+  for (const auto& rv : open) ok = codecWrite(0, rv.reg, rv.val) && ok;
+  for (const auto& rv : start) ok = codecWrite(0, rv.reg, rv.val) && ok;
   return ok;
 }
 
 void AudioManager::codecStopAdc() {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
+  const auto& cfg = slotCfg(0);
   if (cfg.codecAddr == 0) return;
   // The capture start resets the codec, so leave a plain playback state behind:
   // re-run the playback init and re-apply the muted DAC that stop() expects.
-  codecInit();
-  codecMute(true);
+  codecInit(0);
+  codecMute(0, true);
 }
 
 bool AudioManager::beginCapture(uint32_t sampleRate, int8_t dinOverride) {
-  const auto& cfg = BoardConfig::ACTIVE.audio;
+  const auto& cfg = slotCfg(0);
   const auto& mic = BoardConfig::ACTIVE.mic;
-  if (mic.input != BoardConfig::MicInput::I2sCodec || isWm8978(cfg.output)) {
-    log_e("board has no I2S codec microphone");
+  if (mic.input != BoardConfig::MicInput::I2sCodec || !isEs8311(cfg.output) || !routeIncludes(0)) {
+    log_e("board has no I2S codec microphone in the current route");
     return false;
   }
   if (sampleRate < 8000 || sampleRate > 48000) return false;
   if (!begun_ && !begin()) return false;
+  if (!slots_[0].initialized) {
+    log_e("primary codec unavailable for capture");
+    return false;
+  }
 
   // The recorder and the player never run together, so the one I2S
   // peripheral is rebuilt in RX mode instead of paying for a duplex channel.
   stop();
-  teardownI2s();
+  // In the Both route the WM8978 deliberately keeps its clocks running while
+  // idle; soft-mute it before tearing its I2S channel down for capture so the
+  // dying clock cannot pop through the headphones.
+  for (int slot = 0; slot < 2; ++slot) {
+    if (slots_[slot].initialized && isWm8978(slotCfg(slot).output)) {
+      codecMute(slot, true);
+      vTaskDelay(pdMS_TO_TICKS(60));
+    }
+  }
+  teardownI2s(0);
+  teardownI2s(1);
 
   i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
   // Duplex like the vendor's echo test: the codec expects SDIN to be driven by
@@ -973,8 +1072,8 @@ bool AudioManager::beginCapture(uint32_t sampleRate, int8_t dinOverride) {
   // Rebuilding I2S stops MCLK/BCLK for a moment, and the ES8311 latches its
   // serial-port state against the clocks it saw, so re-run the full bring-up
   // now that the RX clock is live before switching the ADC on.
-  if (isEs8311(cfg.output)) codecInit();
-  if (!codecConfigureRate(sampleRate) || !codecStartAdc()) {
+  if (isEs8311(cfg.output)) codecInit(0);
+  if (!codecConfigureRate(0, sampleRate) || !codecStartAdc()) {
     log_e("codec ADC start failed");
     endCapture();
     return false;
@@ -1012,8 +1111,8 @@ void AudioManager::endCapture() {
   captureTx_ = nullptr;
   setAmp(false);  // playback raises it again per stream
   codecStopAdc();
-  // The next play() must not reuse the deleted TX channel or its rate.
-  currentRate_ = 0;
+  // beginCapture() tore down both output channels; the next play() recreates
+  // them at the stream's rate.
 }
 
 }  // namespace freeink
@@ -1037,14 +1136,17 @@ size_t AudioManager::writeCapture(const uint8_t*, size_t, uint32_t) { return 0; 
 void AudioManager::endCapture() {}
 bool AudioManager::parseWavHeader(const WavSource&, WavInfo&) { return false; }
 bool AudioManager::startPlayback(const WavSource&, const WavInfo&, bool) { return false; }
-bool AudioManager::ensureI2s(uint32_t) { return false; }
-void AudioManager::teardownI2s() {}
-bool AudioManager::codecInit() { return false; }
-bool AudioManager::codecWrite(uint8_t, uint8_t) { return false; }
-uint8_t AudioManager::codecRead(uint8_t) { return 0xFF; }
-void AudioManager::codecMute(bool) {}
+bool AudioManager::ensureI2s(int, uint32_t) { return false; }
+void AudioManager::teardownI2s(int) {}
+bool AudioManager::codecInit(int) { return false; }
+bool AudioManager::codecWrite(int, uint8_t, uint8_t) { return false; }
+uint8_t AudioManager::codecRead(int, uint8_t) { return 0xFF; }
+void AudioManager::codecMute(int, bool) {}
 void AudioManager::setAmp(bool) {}
 void AudioManager::rollbackBegin() {}
+bool AudioManager::hasSecondary() const { return false; }
+bool AudioManager::routeIncludes(int) const { return false; }
+bool AudioManager::slotReady(int) const { return false; }
 void AudioManager::taskEntry(void*) {}
 void AudioManager::taskLoop() {}
 }  // namespace freeink

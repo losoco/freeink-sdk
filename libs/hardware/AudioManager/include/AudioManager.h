@@ -29,6 +29,16 @@ class AudioManager {
   enum class PlaybackState : uint8_t { Idle, Playing, Stopping, RestartPending };
 
  public:
+  // Which BoardConfig audio path(s) to drive. Primary = ACTIVE.audio,
+  // Secondary = ACTIVE's optional second codec (e.g. external WM8978 on
+  // Waveshare 3.97), Both = same PCM stream duplicated to both outputs.
+  enum class OutputRoute : uint8_t { Primary = 0, Secondary = 1, Both = 2 };
+
+  void setRoute(OutputRoute route) { route_ = route; }
+  OutputRoute route() const { return route_; }
+  // True when the active board profile describes a second codec path.
+  bool hasSecondary() const;
+
   struct WavSource {
     // Copy up to len bytes to dst, returning the count (0 = EOF, <0 = error).
     std::function<int(uint8_t* dst, size_t len)> read;
@@ -90,9 +100,9 @@ class AudioManager {
 
   // Diagnostics only: raw codec register access so the serial debug commands
   // can poke a codec without a reflash. peekCodec() returns 0xFF when the
-  // codec does not ACK.
-  bool pokeCodec(uint8_t reg, uint8_t value) { return codecWrite(reg, value); }
-  uint8_t peekCodec(uint8_t reg) { return codecRead(reg); }
+  // codec does not ACK. Targets the primary codec.
+  bool pokeCodec(uint8_t reg, uint8_t value) { return codecWrite(0, reg, value); }
+  uint8_t peekCodec(uint8_t reg) { return codecRead(0, reg); }
 
   // Codec power-down (CHIPPOWER off). begin() restores it.
   void powerDown();
@@ -106,20 +116,34 @@ class AudioManager {
     size_t dataLength = 0;
   };
 
+  // One output path (primary or secondary codec) with its own I2S TX channel.
+  struct CodecSlot {
+    bool routed = false;       // selected by the current OutputRoute
+    bool initialized = false;  // codec bring-up succeeded
+    void* txChan = nullptr;    // i2s_chan_handle_t (kept void* to slim the header)
+    bool chanEnabled = false;
+    uint32_t currentRate = 0;
+    // Codec clock rate currently programmed. 0 = codec clocks are rate-agnostic
+    // (ES8311 deriving MCLK from BCLK, ES8388, plain I2S DAC) or not initialized.
+    uint32_t codecRate = 0;
+  };
+
   static void taskEntry(void* self);
   void taskLoop();
   bool parseWavHeader(const WavSource& source, WavInfo& info);
   bool startPlayback(const WavSource& source, const WavInfo& info, bool loop);
-  bool ensureI2s(uint32_t sampleRate);
-  void teardownI2s();
+  bool ensureI2s(int slot, uint32_t sampleRate);
+  void teardownI2s(int slot);
+  bool routeIncludes(int slot) const;
+  bool slotReady(int slot) const;
 
-  bool codecInit();
-  bool codecConfigureRate(uint32_t sampleRate);
+  bool codecInit(int slot);
+  bool codecConfigureRate(int slot, uint32_t sampleRate);
   bool codecStartAdc();
   void codecStopAdc();
-  bool codecWrite(uint8_t reg, uint8_t value);
-  uint8_t codecRead(uint8_t reg);
-  void codecMute(bool mute);
+  bool codecWrite(int slot, uint8_t reg, uint8_t value);
+  uint8_t codecRead(int slot, uint8_t reg);
+  void codecMute(int slot, bool mute);
   void setAmp(bool on);
   void rollbackBegin();
 
@@ -131,14 +155,10 @@ class AudioManager {
   WavInfo wav_;
   bool loop_ = false;
 
-  void* txChan_ = nullptr;  // i2s_chan_handle_t (kept void* to slim the header)
+  CodecSlot slots_[2];
+  OutputRoute route_ = OutputRoute::Primary;
   void* captureChan_ = nullptr;  // i2s_chan_handle_t in RX mode
   void* captureTx_ = nullptr;    // i2s_chan_handle_t in TX mode while capturing
-  volatile bool chanEnabled_ = false;
-  uint32_t currentRate_ = 0;
-  // Codec clock rate currently programmed. 0 = codec clocks are rate-agnostic
-  // (ES8311 deriving MCLK from BCLK, ES8388, plain I2S DAC) or not initialized.
-  uint32_t codecRate_ = 0;
   uint8_t volumePercent_ = 100;
 };
 
