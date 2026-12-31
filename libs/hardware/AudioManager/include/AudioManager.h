@@ -64,6 +64,12 @@ class AudioManager {
   // Analog output volume, 0-100 (maps onto the codec's OUT1/OUT2 registers).
   void setVolume(uint8_t percent);
 
+  // External WM8978 sound controls (no effect on other codecs): 5-band EQ
+  // preset, 3D stereo depth level (0=off..3=high), DAC limiter on/off and
+  // left/right balance (-10 = left louder .. +10 = right louder). Stored even
+  // before begin() and applied during codec bring-up and live changes.
+  void setWmTone(uint8_t eqPreset, uint8_t stereo3d, bool limiter, int8_t balance);
+
   // Starts WAV playback (16-bit PCM, mono or stereo, 8-48 kHz). Stops any
   // current playback first. loop=true replays until stop().
   bool play(const WavSource& source, bool loop);
@@ -144,6 +150,8 @@ class AudioManager {
   bool codecWrite(int slot, uint8_t reg, uint8_t value);
   uint8_t codecRead(int slot, uint8_t reg);
   void codecMute(int slot, bool mute);
+  bool wm8978WriteEffects(int slot);
+  void wm8978ApplyVolume(int slot, uint8_t percent);
   void setAmp(bool on);
   void rollbackBegin();
 
@@ -160,6 +168,11 @@ class AudioManager {
   void* captureChan_ = nullptr;  // i2s_chan_handle_t in RX mode
   void* captureTx_ = nullptr;    // i2s_chan_handle_t in TX mode while capturing
   uint8_t volumePercent_ = 100;
+  // External WM8978 sound profile (defaults reproduce the pre-EQ firmware).
+  uint8_t wmEqPreset_ = 0;
+  uint8_t wm3dLevel_ = 0;
+  bool wmLimiter_ = false;
+  int8_t wmBalance_ = 0;
 };
 
 }  // namespace freeink

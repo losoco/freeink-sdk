@@ -109,17 +109,32 @@ bool wm8978Write(int slot, uint8_t reg, uint16_t value) {
   return Wire.endTransmission() == 0;
 }
 
-// Output volume for an external WM8978 driven as a headphone-only output:
-// R52/R53 drive LOUT1/ROUT1 (3.5mm jack). R54/R55 (LOUT2/ROUT2 BTL speaker) stay
-// muted from init; 0..63 is 1 dB/step below 0x39 (0 dB), bit 6 (0x40) mutes,
-// bit 7 (0x80) makes gain/mute updates wait for a zero crossing (avoids clicks),
-// and R53 bit 8 latches the pair. 0 % mutes, otherwise map 1..100 % across 1..63.
-void wm8978ApplyVolume(int slot, uint8_t percent) {
-  const uint8_t level =
-      static_cast<uint8_t>((percent == 0 ? 0x40 : (1 + (percent * 62) / 100)) | 0x80);
-  wm8978Write(slot, 52, level);
-  wm8978Write(slot, 53, static_cast<uint16_t>(level | (1u << 8)));
+// External WM8978 tone profile. The headphone analog PGA (R52/R53) has 1 dB
+// steps; the DAC digital volume (R11/R12) adds 0.5 dB steps and per-channel
+// balance, so the combined volume uses 0.5 dB resolution with a perceptual
+// (linear-dB) taper capped at 0 dB. EQ presets are 5-band gain sets (dB) on the
+// DAC path; 3D depth adds digital headroom so it does not clip.
+constexpr int kWmEqBandCount = 5;
+struct WmEqPreset {
+  int8_t gainDb[kWmEqBandCount];
+};
+constexpr WmEqPreset kWmEqPresets[] = {
+    {{0, 0, 0, 0, 0}},      // Off / flat
+    {{3, -2, 1, 2, 3}},     // Pop
+    {{2, 1, 0, 1, 2}},      // Classical
+    {{6, 4, 0, 0, 0}},      // Bass boost
+    {{-1, 0, 3, 3, 1}},     // Vocal
+};
+constexpr int kWmEqPresetCount = static_cast<int>(sizeof(kWmEqPresets) / sizeof(kWmEqPresets[0]));
+// Centre/cutoff code for R18..R22: 01 for each band (105, 300, 850 Hz, 2.4k,
+// 6.9k); bands 2-4 use the wide bandwidth bit.
+constexpr uint16_t kWmEqCenterCode = 1u << 5;
+constexpr uint16_t kWmEqBandCode(const int gainDb) {
+  const int code = 12 - gainDb;  // 00000=+12dB, 01100=0dB, 11000=-12dB
+  return static_cast<uint16_t>(code < 0 ? 0 : (code > 24 ? 24 : code));
 }
+constexpr uint16_t kWm3dDepth[] = {0, 4, 8, 12};
+constexpr uint8_t kWm3dHeadroomHalfDb[] = {0, 4, 8, 12};  // -0, -2, -4, -6 dB
 
 // Playback bring-up for the external WM8978, power-sequenced as recommended by
 // the datasheet (minimise output pop/click): mute outputs, enable DAC/mixers,
@@ -197,9 +212,12 @@ bool AudioManager::codecInit(int slot) {
       // 1) mute both output pairs (volume mute + zero-cross update)
       ok = ok && wm8978Write(slot, 52, 0x0C0) && wm8978Write(slot, 53, 0x1C0) &&
            wm8978Write(slot, 54, 0x0C0) && wm8978Write(slot, 55, 0x1C0);
-      // 2) DAC + mixers; BUFIO + VMID (5k), BIAS still off; let VMID settle.
-      // R3 = 0x00F keeps LMIX/RMIX + DACL/DACR on for the LOUT1/ROUT1 headphone
-      // path while leaving LOUT2EN/ROUT2EN (BTL speaker) powered down.
+      // 2) Program EQ/3D/limiter while the DAC is still disabled; EQ3DMODE in
+      // R18 must only change with DAC/ADC powered down. Then DAC + mixers;
+      // BUFIO + VMID (5k), BIAS still off; let VMID settle. R3 = 0x00F keeps
+      // LMIX/RMIX + DACL/DACR on for the LOUT1/ROUT1 headphone path while
+      // leaving LOUT2EN/ROUT2EN (BTL speaker) powered down.
+      ok = ok && wm8978WriteEffects(slot);
       ok = ok && wm8978Write(slot, 3, 0x00F);
       ok = ok && wm8978Write(slot, 1, 0x017);  // BUFIOEN + VMIDSEL=5k, BIASEN=0
       if (ok) delay(250);
@@ -387,6 +405,64 @@ void AudioManager::setVolume(uint8_t percent) {
     codecWrite(slot, 0x30, reg);
     codecWrite(slot, 0x31, reg);
   }
+}
+
+void AudioManager::setWmTone(uint8_t eqPreset, uint8_t stereo3d, bool limiter, int8_t balance) {
+  wmEqPreset_ = eqPreset < kWmEqPresetCount ? eqPreset : 0;
+  wm3dLevel_ = stereo3d < 4 ? stereo3d : 0;
+  wmLimiter_ = limiter;
+  wmBalance_ = balance < -10 ? -10 : (balance > 10 ? 10 : balance);
+  if (!begun_) return;
+  for (int slot = 0; slot < 2; ++slot) {
+    if (!isWm8978(slotCfg(slot).output) || !slotReady(slot)) continue;
+    const bool active = playbackState_.load(std::memory_order_acquire) != PlaybackState::Idle;
+    if (active) {
+      codecMute(slot, true);
+      vTaskDelay(pdMS_TO_TICKS(30));
+    }
+    wm8978WriteEffects(slot);
+    wm8978ApplyVolume(slot, volumePercent_);
+    if (active) codecMute(slot, false);
+  }
+}
+
+bool AudioManager::wm8978WriteEffects(int slot) {
+  const int preset = wmEqPreset_ < kWmEqPresetCount ? wmEqPreset_ : 0;
+  const auto& g = kWmEqPresets[preset].gainDb;
+  bool ok = wm8978Write(slot, 18, static_cast<uint16_t>(0x100u | kWmEqCenterCode | kWmEqBandCode(g[0])));
+  ok = ok && wm8978Write(slot, 19, static_cast<uint16_t>(0x100u | kWmEqCenterCode | kWmEqBandCode(g[1])));
+  ok = ok && wm8978Write(slot, 20, static_cast<uint16_t>(0x100u | kWmEqCenterCode | kWmEqBandCode(g[2])));
+  ok = ok && wm8978Write(slot, 21, static_cast<uint16_t>(0x100u | kWmEqCenterCode | kWmEqBandCode(g[3])));
+  ok = ok && wm8978Write(slot, 22, static_cast<uint16_t>(kWmEqCenterCode | kWmEqBandCode(g[4])));
+  const uint16_t depth = wm3dLevel_ < 4 ? kWm3dDepth[wm3dLevel_] : 0;
+  ok = ok && wm8978Write(slot, 41, depth);
+  ok = ok && wm8978Write(slot, 24, wmLimiter_ ? 0x173u : 0x032u);
+  ok = ok && wm8978Write(slot, 25, 0x000u);
+  return ok;
+}
+
+void AudioManager::wm8978ApplyVolume(int slot, uint8_t percent) {
+  const bool mute = percent == 0;
+  int totalHalf = 0;
+  if (!mute) {
+    // Perceptual (linear-dB) taper capped at 0 dB, 0.5 dB resolution: 1..100 %
+    // maps from -57 dB to 0 dB. Analog PGA supplies whole dB, DAC digital
+    // volume supplies the remaining 0.5 dB step and per-channel balance.
+    totalHalf = ((100 - percent) * 114 + 49) / 99;
+  }
+  const int headHalf = wm3dLevel_ < 4 ? kWm3dHeadroomHalfDb[wm3dLevel_] : 0;
+  int leftHalf = totalHalf + headHalf + (wmBalance_ > 0 ? wmBalance_ * 2 : 0);
+  int rightHalf = totalHalf + headHalf + (wmBalance_ < 0 ? -wmBalance_ * 2 : 0);
+  if (leftHalf > 254) leftHalf = 254;
+  if (rightHalf > 254) rightHalf = 254;
+  const uint8_t ldig = mute ? 0x00 : static_cast<uint8_t>(255 - leftHalf);
+  const uint8_t rdig = mute ? 0x00 : static_cast<uint8_t>(255 - rightHalf);
+  wm8978Write(slot, 11, ldig);
+  wm8978Write(slot, 12, static_cast<uint16_t>(0x100u | rdig));  // DACVU latch
+  const uint8_t analogDb = static_cast<uint8_t>(totalHalf / 2);  // 0..57 dB
+  const uint8_t avol = static_cast<uint8_t>((mute ? 0x40 : (0x39 - analogDb)) | 0x80);
+  wm8978Write(slot, 52, avol);
+  wm8978Write(slot, 53, static_cast<uint16_t>(avol | 0x100u));  // HPVU latch
 }
 
 // DAC mute between alarms so nothing residual reaches the output.
