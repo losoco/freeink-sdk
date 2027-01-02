@@ -112,8 +112,8 @@ bool wm8978Write(int slot, uint8_t reg, uint16_t value) {
 // External WM8978 tone profile. The headphone analog PGA (R52/R53) has 1 dB
 // steps; the DAC digital volume (R11/R12) adds 0.5 dB steps and per-channel
 // balance, so the combined volume uses 0.5 dB resolution with a perceptual
-// (linear-dB) taper capped at 0 dB. EQ presets are 5-band gain sets (dB) on the
-// DAC path; 3D depth adds digital headroom so it does not clip.
+// (linear-dB) taper spanning -56 dB to +6 dB. EQ presets are 5-band gain sets
+// (dB) on the DAC path; 3D depth adds digital headroom so it does not clip.
 constexpr int kWmEqBandCount = 5;
 struct WmEqPreset {
   int8_t gainDb[kWmEqBandCount];
@@ -443,23 +443,27 @@ bool AudioManager::wm8978WriteEffects(int slot) {
 
 void AudioManager::wm8978ApplyVolume(int slot, uint8_t percent) {
   const bool mute = percent == 0;
+  // Perceptual (linear-dB) taper with 0.5 dB resolution: 1..100 % maps from
+  // -56 dB to +6 dB, matching the old firmware's +6 dB full-scale level.
+  // Analog PGA supplies whole dB (including up to +6 dB gain); DAC digital
+  // volume supplies only the remaining 0.5 dB step, 3D headroom and balance.
   int totalHalf = 0;
   if (!mute) {
-    // Perceptual (linear-dB) taper capped at 0 dB, 0.5 dB resolution: 1..100 %
-    // maps from -57 dB to 0 dB. Analog PGA supplies whole dB, DAC digital
-    // volume supplies the remaining 0.5 dB step and per-channel balance.
-    totalHalf = ((100 - percent) * 114 + 49) / 99;
+    totalHalf = ((100 - percent) * 124 + 49) / 99 - 12;
   }
+  // Floor division so a sub-zero total splits into whole-dB analog gain plus
+  // a non-negative 0.5 dB digital attenuation step.
+  const int analogDb = totalHalf >= 0 ? totalHalf / 2 : -((-totalHalf + 1) / 2);
+  const int digitalBaseHalf = totalHalf - analogDb * 2;  // 0 or 1 half-dB
   const int headHalf = wm3dLevel_ < 4 ? kWm3dHeadroomHalfDb[wm3dLevel_] : 0;
-  int leftHalf = totalHalf + headHalf + (wmBalance_ > 0 ? wmBalance_ * 2 : 0);
-  int rightHalf = totalHalf + headHalf + (wmBalance_ < 0 ? -wmBalance_ * 2 : 0);
+  int leftHalf = digitalBaseHalf + headHalf + (wmBalance_ > 0 ? wmBalance_ * 2 : 0);
+  int rightHalf = digitalBaseHalf + headHalf + (wmBalance_ < 0 ? -wmBalance_ * 2 : 0);
   if (leftHalf > 254) leftHalf = 254;
   if (rightHalf > 254) rightHalf = 254;
   const uint8_t ldig = mute ? 0x00 : static_cast<uint8_t>(255 - leftHalf);
   const uint8_t rdig = mute ? 0x00 : static_cast<uint8_t>(255 - rightHalf);
   wm8978Write(slot, 11, ldig);
   wm8978Write(slot, 12, static_cast<uint16_t>(0x100u | rdig));  // DACVU latch
-  const uint8_t analogDb = static_cast<uint8_t>(totalHalf / 2);  // 0..57 dB
   const uint8_t avol = static_cast<uint8_t>((mute ? 0x40 : (0x39 - analogDb)) | 0x80);
   wm8978Write(slot, 52, avol);
   wm8978Write(slot, 53, static_cast<uint16_t>(avol | 0x100u));  // HPVU latch
@@ -510,6 +514,17 @@ void AudioManager::powerDown() {
   for (int slot = 0; slot < 2; ++slot) {
     if (!slots_[slot].initialized) continue;
     const auto& cfg = slotCfg(slot);
+    if (isWm8978(cfg.output)) {
+      // Mute the outputs and soft-mute the DAC while the I2S clocks are still
+      // running, then reset the codec. This keeps route switches and deep
+      // sleep power-down free of an output pop.
+      wm8978Write(slot, 52, 0x0C0);
+      wm8978Write(slot, 53, 0x1C0);
+      wm8978Write(slot, 54, 0x0C0);
+      wm8978Write(slot, 55, 0x1C0);
+      wm8978Write(slot, 10, 0x048);
+      vTaskDelay(pdMS_TO_TICKS(30));
+    }
     teardownI2s(slot);
     if (isEs8311(cfg.output)) {
       // Like M5Unified's disable path: drop the amp and the codec rail.
